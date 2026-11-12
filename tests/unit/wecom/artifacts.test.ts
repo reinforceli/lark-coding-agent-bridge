@@ -21,6 +21,33 @@ async function setup(ack = 0) {
 }
 
 describe('WeCom artifact delivery', () => {
+  it('resolves a relative output link and sends the scanned file only once without a false failure', async () => {
+    const h = await setup();
+    await writeFile(join(h.outputDir, '测试数据-销量汇总.xlsx'), 'workbook');
+    const result = await deliverArtifacts({ ...h, target: 'u',
+      finalText: '[交付文件](测试数据-销量汇总.xlsx)', stopped: () => false });
+    expect(result).toEqual({ sent: ['测试数据-销量汇总.xlsx'], failed: [] });
+    expect(h.uploadMedia).toHaveBeenCalledTimes(1);
+  });
+
+  it('still reports genuinely missing relative links', async () => {
+    const h = await setup();
+    const result = await deliverArtifacts({ ...h, target: 'u', finalText: '[文件](missing.xlsx)', stopped: () => false });
+    expect(result.sent).toEqual([]);
+    expect(result.failed).toHaveLength(1);
+    expect(h.uploadMedia).not.toHaveBeenCalled();
+  });
+
+  it('preserves workspace-relative links when a different output file has the same name', async () => {
+    const h = await setup();
+    await writeFile(join(h.cwd, 'report.csv'), 'workspace');
+    await writeFile(join(h.outputDir, 'report.csv'), 'output');
+    const result = await deliverArtifacts({ ...h, target: 'u', finalText: '[文件](report.csv)', stopped: () => false });
+    expect(result.failed).toEqual([]);
+    expect(h.uploadMedia).toHaveBeenCalledWith('file', 'report.csv', Buffer.from('workspace'));
+    expect(h.uploadMedia).toHaveBeenCalledWith('file', 'report.csv', Buffer.from('output'));
+  });
+
   it('sends PNGs as images and reports as files, deduplicating final-text links', async () => {
     const h = await setup();
     const png = Buffer.from('89504e470d0a1a0a00000000', 'hex');

@@ -22,6 +22,8 @@ import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 
 export interface StartRunFlowInput {
+  /** Reports cancellation while the request waits or prepares its agent. */
+  cancelled?: () => boolean;
   scopeId: string;
   scope: ScopeContext;
   prompt: string;
@@ -140,6 +142,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   let execution: RunExecution;
   try {
     execution = await input.executor.submit({
+      cancelled: input.cancelled,
       scopeId: input.scopeId,
       policy,
       sessionId,

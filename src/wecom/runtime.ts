@@ -85,6 +85,7 @@ export async function startWecomBridge(deps: StartWecomBridgeDeps): Promise<Weco
     url: creds.websocketUrl ?? WECOM_DEFAULT_WS_URL,
     ...(creds.deviceId ? { deviceId: creds.deviceId } : {}),
     onFrame: (frame) => {
+      log.info('wecom', 'inbound frame', { cmd: frame.cmd, bodyKeys: Object.keys(frame.body ?? {}) });
       const task = bridge.onFrame(frame).catch((err: unknown) => {
         log.fail('wecom', err, { step: 'inbound' });
       });

@@ -114,7 +114,7 @@ lark-channel-bridge profile create wx --agent claude --channel wecom \
 lark-channel-bridge run --profile wx
 ```
 
-创建时会与企业微信网关做一次 Smart Robot 订阅握手以校验凭据，校验通过才写入配置（凭据保存在 `0600` 权限的 `config.json` 中）。省略 `--wecom-*` 参数时，交互式终端会逐项提示输入。可选 `--wecom-ws-url` 覆盖默认网关地址。
+创建时会与企业微信网关做一次 Smart Robot 订阅握手以校验凭据，校验通过才写入配置（凭据保存在 `0600` 权限的 `config.json` 中）。省略 bot_id 和 secret 参数时，交互式终端可选择「扫码创建／接入智能机器人」或「手动填写」。扫码方式会显示终端二维码和浏览器备用链接，使用企业微信扫码确认后自动获取凭据，最多等待 5 分钟，Ctrl+C 可取消；Windows 和 Linux 均支持。可选 `--wecom-ws-url` 覆盖默认网关地址。
 
 WeCom profile 复用会话、工作目录、多 profile 与 `run/ps/kill` 生命周期管理。当前桥接未实现企业微信交互卡片，命令为纯文本子集：`/help`、`/new`、`/stop`、`/status`、`/cd <绝对路径>`（仅管理员）。访问控制默认关闭：拥有者、管理员及已加入白名单的用户/群可用。图片与文件接收（含 AES 解密）与原生流式回复均已支持。流窗口过期后继续收集最终结果，并向私聊用户或原群聊主动发送；`/new` 会停止当前任务、等待旧事件处理结束，再清理会话；重启会先停止旧运行。
 
@@ -346,6 +346,31 @@ pnpm build
 ```
 
 `pnpm test` 包含 unit、integration 和 process-level adapter 测试。CI 在 macOS、Ubuntu、Windows 上执行 `pnpm install --frozen-lockfile`、`pnpm test`、`pnpm typecheck` 和 `pnpm build`。
+
+** 已显式构建，打包时跳过重复构建脚本**
+npm pack --ignore-scripts
+
+当前版本生成：
+
+lark-channel-bridge-0.7.1.tgz
+
+包包含编译产物和运行入口，不包含机器人凭据、项目 node_modules；测试机安装时会下载运行依赖。
+
+1. 在测试机安装到独立目录，避免覆盖全局正式版：
+
+npm install --prefix D:\bridge-test D:\AppServ\www\lark-coding-agent-bridge\lark-channel-bridge-0.7.1.tgz
+
+3. 使用独立测试配置启动：
+
+$env:LARK_CHANNEL_HOME = 'D:\bridge-test-data'
+
+# 交互输入测试机器人的凭据
+& D:\bridge-test\node_modules\.bin\lark-channel-bridge.cmd profile create wx-test --agent claude --channel wecom
+
+& D:\bridge-test\node_modules\.bin\lark-channel-bridge.cmd run --profile wx-test
+
+测试机需安装并登录 Claude 或 Codex；测试企业微信业务工具还需安装、授权 wecom-cli。测试机器人也应独立使用，避免同一机器人长连接互相踢下线。
+
 
 ## 可选：遥测（Telemetry）
 

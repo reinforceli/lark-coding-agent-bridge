@@ -1,3 +1,4 @@
+import { stopProcessTree } from '../../platform/process-tree';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -92,6 +93,7 @@ export class ClaudeAdapter implements AgentAdapter {
       cwd: opts.cwd,
       env: mergeProcessEnv(process.env, this.wecomChannel ? buildWecomChannelEnv(this.wecomChannel) : buildLarkChannelEnv(this.larkChannel)),
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     }) as ClaudeChild;
 
     log.info('agent', 'spawn', {
@@ -145,31 +147,16 @@ export class ClaudeAdapter implements AgentAdapter {
     // SIGKILL cascade. Callers (channel.ts, /doctor) override per-run with
     // a value derived from preferences.
     const stopGraceMs = opts.stopGraceMs ?? 5000;
+    let stopping: Promise<void> | undefined;
+    let interrupted = false;
 
     return {
       runId: opts.runId,
-      events: createEventStream(child, stderrChunks, () => runtimeError),
-      async stop() {
-        if (child.exitCode !== null || child.signalCode !== null) return;
-        log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs: stopGraceMs });
-        child.kill('SIGTERM');
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            if (child.exitCode === null && child.signalCode === null) {
-              log.warn('agent', 'stop-sigkill', {
-                pid: child.pid ?? null,
-                graceMs: stopGraceMs,
-                reason: 'grace-period-expired',
-              });
-              child.kill('SIGKILL');
-            }
-            resolve();
-          }, stopGraceMs);
-          child.once('exit', () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
+      events: createEventStream(child, stderrChunks, () => runtimeError, () => stopping, () => interrupted),
+      stop() {
+        if (!stopping && child.exitCode === null && child.signalCode === null && !runtimeError) interrupted = true;
+        stopping ??= stopProcessTree(child, stopGraceMs);
+        return stopping;
       },
       waitForExit(timeoutMs: number): Promise<boolean> {
         if (child.exitCode !== null || child.signalCode !== null) {
@@ -191,10 +178,13 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 }
 
+/** Translate child output; getters expose runtime errors, stop completion and intentional cancellation. */
 async function* createEventStream(
   child: ClaudeChild,
   stderrChunks: Buffer[],
   getError: () => Error | null,
+  getStopping: () => Promise<void> | undefined,
+  isInterrupted: () => boolean,
 ): AsyncGenerator<AgentEvent> {
   // If fork itself failed synchronously, child.pid is undefined. The 'error'
   // event (ENOENT etc.) fires in the next tick, so also check getError().
@@ -213,10 +203,15 @@ async function* createEventStream(
   let silentExitTimer: ReturnType<typeof setTimeout> | undefined;
   const closeSilentStdout = (): void => {
     silentExitTimer = setTimeout(() => {
-      if (!sawStdout && !child.stdout.readableEnded) child.stdout.destroy();
+      if (!sawStdout || child.signalCode !== null || (child.exitCode !== null && child.exitCode !== 0)) {
+        // Destroying the pipe alone does not close readline's async iterator.
+        rl.close();
+        child.stdout.destroy();
+      }
     }, 50);
   };
   child.once('exit', closeSilentStdout);
+  if (child.exitCode !== null || child.signalCode !== null) closeSilentStdout();
   try {
     for await (const line of rl) {
       sawStdout = true;
@@ -228,7 +223,10 @@ async function* createEventStream(
       } catch {
         continue;
       }
-      yield* translateEvent(parsed);
+      for (const event of translateEvent(parsed)) {
+        if (isInterrupted() && (event.type === 'done' || event.type === 'error')) continue;
+        yield event;
+      }
     }
   } finally {
     if (silentExitTimer) clearTimeout(silentExitTimer);
@@ -236,6 +234,7 @@ async function* createEventStream(
     rl.close();
   }
 
+  await getStopping();
   const earlyRuntimeError = getError();
   if (earlyRuntimeError && child.exitCode === null && child.signalCode === null) {
     yield {
@@ -258,7 +257,9 @@ async function* createEventStream(
   });
 
   const runtimeError = getError();
-  if (exitCode !== 0 && exitCode !== null) {
+  if (isInterrupted() && !runtimeError) {
+    yield { type: 'done', terminationReason: 'interrupted' };
+  } else if (exitCode !== 0 && exitCode !== null) {
     const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
     const detail = stderr ? `: ${stderr.slice(0, 500)}` : '';
     yield {

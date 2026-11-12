@@ -80,7 +80,16 @@ export async function deliverArtifacts(input: {
     if (input.stopped()) break;
     const name = basename(candidate);
     try {
-      const path = await realpath(resolve(cwd, candidate));
+      let path: string;
+      try {
+        path = await realpath(resolve(cwd, candidate));
+      } catch (err) {
+        // Bare/relative links may refer to this run's output directory.
+        // Only retry a missing relative path; never reinterpret absolute or escaping links.
+        const outputPath = resolve(output, candidate);
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT' || isAbsolute(candidate) || !inside(output, outputPath)) throw err;
+        path = await realpath(outputPath);
+      }
       const key = process.platform === 'win32' ? path.toLowerCase() : path;
       if (seen.has(key)) continue;
       seen.add(key);

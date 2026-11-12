@@ -18,6 +18,18 @@ import { createTmpProfile } from '../../helpers/tmp-profile.js';
 const cleanups: Array<() => Promise<void>> = [];
 
 describe('profile logger observability', () => {
+  it('keeps long terminal diagnostics readable while redacting credentials', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const prefix = 'diagnostic '.repeat(20);
+      log.warn('agent', 'stderr', { line: `${prefix}{"token":"private-value","query_source":"sdk"}` });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`${prefix}{"token":"[REDACTED]","query_source":"sdk"}`));
+      expect(warn.mock.calls.flat().join(' ')).not.toContain('private-value');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   afterEach(async () => {
     await closeLogger();
     await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));

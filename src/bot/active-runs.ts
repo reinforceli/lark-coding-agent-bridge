@@ -86,12 +86,16 @@ export class ActiveRuns {
     return true;
   }
 
+  /** Stop every registered run, preserving failed handles and reporting all failures. */
   async stopAll(): Promise<void> {
-    const all = [...this.handles.values()];
-    this.handles.clear();
-    this.reservations.clear();
-    for (const h of all) h.interrupted = true;
-    await Promise.allSettled(all.map((h) => h.run.stop()));
+    const all = [...this.handles.entries()];
+    for (const [, h] of all) h.interrupted = true;
+    const results = await Promise.allSettled(all.map(async ([scope, h]) => {
+      await h.run.stop();
+      this.unregister(scope, h.run);
+    }));
+    const errors = results.flatMap((result) => result.status === 'rejected' ? [result.reason] : []);
+    if (errors.length) throw new AggregateError(errors, 'Failed to stop active runs');
   }
 
   async waitForAll(timeoutMs = 300_000): Promise<void> {

@@ -35,6 +35,7 @@ async function harness(agent = new FakeAgentAdapter({ id: 'claude' })) {
   const handle = await startWecomBridge({
     profileConfig: normalizeProfileConfig({
       schemaVersion: 2, agentKind: agent.id, channelKind: 'wecom',
+      preferences: { maxConcurrentRuns: 1 },
       ...(agent.id === 'codex' ? { codex: { binaryPath: 'codex' } } : {}),
       wecom: { botId: 'b', secret: 's', ownerUserId: 'u1' },
       workspaces: { default: tmp.workspace },
@@ -80,6 +81,196 @@ function blockingAgent(lateSession = false): { agent: FakeAgentAdapter; stop: Re
 }
 
 describe('WeCom review regressions', () => {
+  it('cancels preparation on stop and releases the slot for the next message', async () => {
+    const agent = new FakeAgentAdapter({ id: 'claude' });
+    let release!: () => void;
+    const prepare = vi.fn().mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    Object.assign(agent, { prepareRun: prepare });
+    const h = await harness(agent);
+    h.receive(message('old request', 'prepare-old'));
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+    h.receive(message('/stop', 'prepare-stop'));
+    await vi.waitFor(() => expect(h.sent.length).toBeGreaterThan(0));
+    release();
+    h.receive(message('new request', 'prepare-new'));
+    await vi.waitFor(() => expect(agent.runs).toHaveLength(1), { timeout: 2000 });
+    expect(agent.runs[0]!.opts.prompt).toContain('new request');
+  });
+
+  it('does not deliver a file when stop arrives during upload', async () => {
+    const agent = new FakeAgentAdapter({ id: 'claude' });
+    vi.spyOn(agent, 'run').mockImplementation((opts) => ({
+      runId: opts.runId, stop: async () => {}, waitForExit: async () => true,
+      events: (async function* (): AsyncIterable<AgentEvent> {
+        const context = JSON.parse(opts.prompt.match(/<bridge_context>\n(.*?)\n<\/bridge_context>/s)![1]!);
+        if (opts.prompt.includes('generate')) await writeFile(join(context.outputDir, 'result.txt'), 'report');
+        yield { type: 'done', terminationReason: 'normal' };
+      })(),
+    }));
+    const h = await harness(agent);
+    let release!: () => void;
+    h.request.mockImplementation(async (cmd, body) => {
+      h.sent.push({ cmd, body });
+      if (cmd === 'aibot_upload_media_init') await new Promise<void>((resolve) => { release = resolve; });
+      return { errcode: 0, upload_id: 'up', media_id: 'media' };
+    });
+    h.receive(message('generate', 'upload-old'));
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    h.receive(message('/stop', 'upload-stop'));
+    await vi.waitFor(() => expect(JSON.stringify(h.sent)).toContain('当前没有正在运行的任务'));
+    release();
+    h.receive(message('followup', 'upload-followup'));
+    await vi.waitFor(() => expect(agent.run).toHaveBeenCalledTimes(2), { timeout: 2000 });
+    expect(h.sent.some((frame) => frame.cmd === 'aibot_send_msg' && frame.body?.msgtype === 'file')).toBe(false);
+  });
+
+  it('starts a new message after stopping the previous run', async () => {
+    const fake = blockingAgent();
+    const h = await harness(fake.agent);
+    h.receive(message('first', 'before-stop'));
+    await vi.waitFor(() => expect(fake.agent.run).toHaveBeenCalledOnce());
+    h.receive(message('/stop', 'stop-now'));
+    await vi.waitFor(() => expect(JSON.stringify(h.sent)).toContain('已中断'));
+    h.receive(message('next', 'after-stop'));
+    await vi.waitFor(() => expect(fake.agent.run).toHaveBeenCalledTimes(2));
+  });
+
+  it('merges a file callback delivered after its text into a single run', async () => {
+    vi.spyOn(media, 'loadMedia').mockResolvedValue(Buffer.from('late workbook'));
+    const h = await harness();
+    h.receive(message('汇总销量', 'text-before-file'));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    h.receive({ cmd: 'aibot_msg_callback', headers: { req_id: 'late-upload' }, body: {
+      msgid: 'late-upload', from: { userid: 'u1' }, msgtype: 'file',
+      file: { filename: 'monthly.xlsx', url: 'https://example.com/file' },
+    } });
+    await vi.waitFor(() => expect(h.agent.runs).toHaveLength(1));
+    const input = JSON.parse(h.agent.runOptions[0]!.prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
+    expect(input.text).toBe('汇总销量');
+    expect(input.attachments).toHaveLength(1);
+    expect(await readFile(input.attachments[0].path, 'utf8')).toBe('late workbook');
+    expect(JSON.stringify(h.sent)).not.toContain('请发送处理要求');
+  });
+
+  it('waits for file download and passes its exact bytes to the following text request', async () => {
+    let finish!: (bytes: Buffer) => void;
+    vi.spyOn(media, 'loadMedia').mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const h = await harness();
+    h.receive({ cmd: 'aibot_msg_callback', headers: { req_id: 'upload' }, body: {
+      msgid: 'upload', from: { userid: 'u1' }, msgtype: 'file',
+      file: { filename: 'monthly.xlsx', url: 'https://example.com/file' },
+    } });
+    h.receive(message('汇总上传附件', 'summarize'));
+    await vi.waitFor(() => expect(media.loadMedia).toHaveBeenCalledOnce());
+    expect(h.agent.runs).toHaveLength(0);
+    finish(Buffer.from('the uploaded workbook'));
+    await vi.waitFor(() => expect(h.agent.runs).toHaveLength(1));
+    const input = JSON.parse(h.agent.runOptions[0]!.prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
+    expect(input.text).toBe('汇总上传附件');
+    expect(input.attachments[0]).toMatchObject({ originalName: 'monthly.xlsx', decision: 'accepted' });
+    expect(await readFile(input.attachments[0].path, 'utf8')).toBe('the uploaded workbook');
+    expect(JSON.stringify(h.sent)).not.toContain('当前会话已有运行');
+    h.receive(message('/new', 'clear-file'));
+    await vi.waitFor(() => expect(JSON.stringify(h.sent)).toContain('已开始新会话'));
+    h.receive(message('next', 'no-file'));
+    await vi.waitFor(() => expect(h.agent.runs).toHaveLength(2));
+    expect(h.agent.runOptions[1]!.prompt).toContain('"attachments":[]');
+  });
+
+  it('does not silently substitute other data when attachment download fails', async () => {
+    vi.spyOn(media, 'loadMedia').mockRejectedValue(new Error('download unavailable'));
+    const h = await harness();
+    h.receive({ cmd: 'aibot_msg_callback', headers: { req_id: 'bad-file' }, body: {
+      msgid: 'bad-file', from: { userid: 'u1' }, msgtype: 'file',
+      file: { filename: 'monthly.xlsx', url: 'https://example.com/file' },
+    } });
+    h.receive(message('汇总', 'bad-followup'));
+    await vi.waitFor(() => expect(h.agent.runs).toHaveLength(1));
+    expect(h.sent.filter((frame) => JSON.stringify(frame).includes('附件下载失败'))).toHaveLength(1);
+    const input = JSON.parse(h.agent.runOptions[0]!.prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
+    expect(input.attachments).toEqual([]);
+    expect(input.attachmentErrors[0]).toMatchObject({ originalName: 'monthly.xlsx', decision: 'rejected' });
+    h.receive(message('你好', 'unrelated-after-failure'));
+    await vi.waitFor(() => expect(h.agent.runs).toHaveLength(2));
+    expect(JSON.stringify(h.sent)).not.toContain('当前会话已有运行');
+  });
+
+  it('does not merge a late independent file into text waiting behind a long run', async () => {
+    vi.spyOn(media, 'loadMedia').mockResolvedValue(Buffer.from('independent file'));
+    const fake = blockingAgent();
+    const h = await harness(fake.agent);
+    h.receive(message('long task', 'long-task'));
+    await vi.waitFor(() => expect(fake.agent.run).toHaveBeenCalledOnce());
+    h.receive(message('unrelated queued question', 'queued-text'));
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    h.receive({ cmd: 'aibot_msg_callback', headers: { req_id: 'independent-file' }, body: {
+      msgid: 'independent-file', from: { userid: 'u1' }, msgtype: 'file',
+      file: { filename: 'later.xlsx', url: 'https://example.com/file' },
+    } });
+    await fake.stop();
+    await vi.waitFor(() => expect(fake.agent.run).toHaveBeenCalledTimes(2));
+    const options = vi.mocked(fake.agent.run).mock.calls[1]![0];
+    const input = JSON.parse(options.prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
+    expect(input.attachments).toEqual([]);
+    await vi.waitFor(() => expect(JSON.stringify(h.sent)).toContain('已收到附件'));
+  });
+
+  it.each([1, 2])('stops and releases the single pool slot when ACK %s rejects', async (failureIndex) => {
+    vi.spyOn(log, 'fail').mockImplementation(() => {});
+    const fake = blockingAgent();
+    const h = await harness(fake.agent);
+    let requests = 0;
+    h.request.mockImplementation(async (cmd, body) => {
+      if (++requests === failureIndex) throw new Error('ACK failed');
+      h.sent.push({ cmd, body });
+      return { errcode: 0 };
+    });
+    h.receive(message('first', 'initial-failure'));
+    await vi.waitFor(() => expect(fake.stop).toHaveBeenCalledOnce());
+    expect(fake.wait).toHaveBeenCalled();
+    h.receive(message('next', 'after-initial-failure'));
+    await vi.waitFor(() => expect(fake.agent.run).toHaveBeenCalledTimes(2));
+    expect(JSON.stringify(h.sent)).not.toContain('当前会话已有运行');
+  });
+
+  it('rejects a directly attached failed file, then accepts a successful replacement', async () => {
+    vi.spyOn(media, 'loadMedia').mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue(Buffer.from('replacement'));
+    const h = await harness();
+    const upload = (id: string): WecomFrame => ({ cmd: 'aibot_msg_callback', headers: { req_id: id }, body: {
+      msgid: id, from: { userid: 'u1' }, msgtype: 'file', text: { content: '分析附件' },
+      file: { filename: 'report.xlsx', url: 'https://example.com/file' },
+    } });
+    h.receive(upload('direct-failure'));
+    await vi.waitFor(() => expect(JSON.stringify(h.sent)).toContain('附件下载失败'));
+    expect(h.agent.runs).toHaveLength(0);
+    h.receive(upload('replacement'));
+    await vi.waitFor(() => expect(h.agent.runs).toHaveLength(1));
+    const input = JSON.parse(h.agent.runOptions[0]!.prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
+    expect(input.attachmentErrors).toEqual([]);
+    expect(input.attachments[0].decision).toBe('accepted');
+  });
+
+  it.each(['finish', 'stop', 'reset', 'disconnect'])('handles queued messages on %s without concurrent runs', async (action) => {
+    const fake = blockingAgent();
+    const h = await harness(fake.agent);
+    h.receive(message('first', 'queue-first'));
+    await vi.waitFor(() => expect(fake.agent.run).toHaveBeenCalledOnce());
+    h.receive(message('second', 'queue-second'));
+    if (action === 'finish') {
+      await fake.stop();
+      await vi.waitFor(() => expect(fake.agent.run).toHaveBeenCalledTimes(2));
+    } else {
+      if (action === 'disconnect') await h.handle.disconnect();
+      else {
+        h.receive(message(action === 'stop' ? '/stop' : '/new', 'queue-cancel'));
+        await vi.waitFor(() => expect(JSON.stringify(h.sent)).toContain(action === 'stop' ? '已中断' : '已开始新会话'));
+      }
+      await h.handle.disconnect();
+      expect(fake.agent.run).toHaveBeenCalledOnce();
+    }
+    expect(JSON.stringify(h.sent)).not.toContain('当前会话已有运行');
+  });
+
   it.each(['claude', 'codex'] as const)('returns %s generated files through upload and native media send', async (id) => {
     const agent = new FakeAgentAdapter({ id });
     vi.spyOn(agent, 'run').mockImplementation((opts) => ({
@@ -117,6 +308,9 @@ describe('WeCom review regressions', () => {
     const flush = vi.spyOn(h.sessions, 'flush');
     h.receive(message('run', 'live'));
     await vi.waitFor(() => expect(h.request).toHaveBeenCalled());
+    expect(h.request.mock.calls[0]?.[1]).toMatchObject({
+      stream: { content: '正在处理，请稍候…', finish: false },
+    });
     await h.handle.disconnect();
     expect(fake.stop).toHaveBeenCalledOnce();
     expect(fake.wait).toHaveBeenCalled();
@@ -145,7 +339,8 @@ describe('WeCom review regressions', () => {
     h.receive({ cmd: 'aibot_msg_callback', headers: { req_id: 'file' }, body: {
       msgid: 'file', from: { userid: 'u1' }, msgtype: 'file', file: { filename, url: 'https://example.com/file' },
     } });
-    await vi.waitFor(() => expect(h.agent.runs).toHaveLength(1));
+    await vi.waitFor(() => expect(JSON.stringify(h.sent)).toContain('已收到附件'));
+    expect(h.agent.runs).toHaveLength(0);
     const dir = join(h.tmp.profile, 'media');
     const files = await readdir(dir);
     expect(files).toHaveLength(1);

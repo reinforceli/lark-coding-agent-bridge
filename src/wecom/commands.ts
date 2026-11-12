@@ -1,5 +1,6 @@
 import type { ActiveRuns } from '../bot/active-runs';
 import type { ProfileConfig } from '../config/profile-schema';
+import { log } from '../core/logger';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import type { SessionStore } from '../session/store';
 import type { SessionCatalog } from '../session/catalog';
@@ -60,8 +61,18 @@ export async function handleWecomCommand(text: string, deps: WecomCommandDeps): 
     }
     case 'stop':
     case '中断': {
-      const stopped = deps.activeRuns.interrupt(deps.scopeId);
-      return stopped ? '已中断当前运行。' : '当前没有正在运行的任务。';
+      const handle = deps.activeRuns.get(deps.scopeId);
+      if (!handle) return '当前没有正在运行的任务。';
+      handle.interrupted = true;
+      try {
+        await handle.run.stop();
+        if (!await handle.run.waitForExit(30_000)) return '任务尚未退出，请稍后查看状态。';
+        deps.activeRuns.unregister(deps.scopeId, handle.run);
+        return '已中断当前运行。';
+      } catch (err) {
+        log.fail('wecom', err, { step: 'stop' });
+        return '停止任务失败，无法确认进程已退出，请检查宿主机日志。';
+      }
     }
     case 'status': {
       const cwd = deps.workspaces.cwdFor(deps.scopeId) ?? deps.profile.workspaces.default ?? '(默认)';

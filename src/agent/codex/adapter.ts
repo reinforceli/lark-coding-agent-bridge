@@ -1,3 +1,4 @@
+import { stopProcessTree } from '../../platform/process-tree';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { join } from 'node:path';
@@ -117,6 +118,7 @@ export class CodexAdapter implements AgentAdapter {
       cwd: opts.cwd,
       env: mergeProcessEnv(process.env, envOverrides),
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     }) as CodexChild;
 
     log.info('agent', 'spawn', {
@@ -161,32 +163,15 @@ export class CodexAdapter implements AgentAdapter {
     child.stdin.end(this.wecomChannel ? `${WECOM_SYSTEM_PROMPT}\n\n## user_message\n\n${opts.prompt}` : prefixBridgeSystemPrompt(opts.prompt, this.botIdentity), 'utf8');
 
     const stopGraceMs = opts.stopGraceMs ?? this.defaultStopGraceMs;
+    let stopping: Promise<void> | undefined;
 
     return {
       runId: opts.runId,
-      events: createEventStream(child, stderrChunks, () => runtimeError, () => stopReason),
-      async stop() {
-        if (child.exitCode !== null || child.signalCode !== null) return;
+      events: createEventStream(child, stderrChunks, () => runtimeError, () => stopReason, () => stopping),
+      stop() {
         stopReason = 'interrupted';
-        log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs: stopGraceMs });
-        child.kill('SIGTERM');
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            if (child.exitCode === null && child.signalCode === null) {
-              log.warn('agent', 'stop-sigkill', {
-                pid: child.pid ?? null,
-                graceMs: stopGraceMs,
-                reason: 'grace-period-expired',
-              });
-              child.kill('SIGKILL');
-            }
-            resolve();
-          }, stopGraceMs);
-          child.once('exit', () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
+        stopping ??= stopProcessTree(child, stopGraceMs);
+        return stopping;
       },
       waitForExit(timeoutMs: number): Promise<boolean> {
         if (child.exitCode !== null || child.signalCode !== null) {
@@ -213,6 +198,7 @@ async function* createEventStream(
   stderrChunks: Buffer[],
   getError: () => Error | null,
   getStopReason: () => CodexFinishReason | undefined,
+  getStopping: () => Promise<void> | undefined,
 ): AsyncGenerator<AgentEvent> {
   const translator = new CodexJsonlTranslator();
   if (!child.pid) {
@@ -230,10 +216,14 @@ async function* createEventStream(
   let silentExitTimer: ReturnType<typeof setTimeout> | undefined;
   const closeSilentStdout = (): void => {
     silentExitTimer = setTimeout(() => {
-      if (!sawStdout && !child.stdout.readableEnded) child.stdout.destroy();
+      if (!sawStdout || child.signalCode !== null || (child.exitCode !== null && child.exitCode !== 0)) {
+        rl.close();
+        child.stdout.destroy();
+      }
     }, 50);
   };
   child.once('exit', closeSilentStdout);
+  if (child.exitCode !== null || child.signalCode !== null) closeSilentStdout();
   try {
     for await (const line of rl) {
       sawStdout = true;
@@ -253,6 +243,7 @@ async function* createEventStream(
     rl.close();
   }
 
+  await getStopping();
   const earlyRuntimeError = getError();
   if (earlyRuntimeError && child.exitCode === null && child.signalCode === null) {
     yield* translator.fail(`codex runtime error: ${earlyRuntimeError.message}`);

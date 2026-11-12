@@ -16,6 +16,8 @@ export interface RunExecutorDeps {
 }
 
 export interface SubmitRunInput {
+  /** Reports whether the caller cancelled this request before spawning. */
+  cancelled?: () => boolean;
   scopeId: string;
   policy: RunPolicyAllow;
   sessionId?: string;
@@ -61,6 +63,7 @@ export class RunExecutor {
   }
 
   async submit(input: SubmitRunInput): Promise<RunExecution> {
+    if (input.cancelled?.()) throw new RunRejected('run-cancelled', 'run cancelled before spawn');
     const submittedAt = this.now();
     if (input.policy.expiresAt <= this.now()) {
       throw new RunRejected('policy-expired', 'run policy expired before spawn');
@@ -80,6 +83,11 @@ export class RunExecutor {
     if (!release) {
       releaseScope();
       throw new RunRejected('pool-full', 'process pool is full');
+    }
+    if (input.cancelled?.()) {
+      release();
+      releaseScope();
+      throw new RunRejected('run-cancelled', 'run cancelled while queued');
     }
     if (this.activeRuns.newRunsPaused()) {
       release();
@@ -113,6 +121,11 @@ export class RunExecutor {
       releaseScope();
       if (err instanceof SpawnFailed) throw err;
       throw new SpawnFailed('agent prepare failed', err, 'agent-prepare-failed');
+    }
+    if (input.cancelled?.()) {
+      release();
+      releaseScope();
+      throw new RunRejected('run-cancelled', 'run cancelled during preparation');
     }
     if (this.activeRuns.newRunsPaused()) {
       release();

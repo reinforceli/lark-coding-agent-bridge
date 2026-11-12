@@ -8,7 +8,7 @@ function deps(over: Partial<WecomCommandDeps> = {}): WecomCommandDeps {
     isAdmin: false,
     sessions: { clear: vi.fn() } as unknown as WecomCommandDeps['sessions'],
     workspaces: { cwdFor: vi.fn(() => '/work'), setCwd: vi.fn() } as unknown as WecomCommandDeps['workspaces'],
-    activeRuns: { interrupt: vi.fn(() => false) } as unknown as WecomCommandDeps['activeRuns'],
+    activeRuns: { get: vi.fn(() => undefined) } as unknown as WecomCommandDeps['activeRuns'],
     profile: {
       agentKind: 'claude',
       workspaces: { default: '/default' },
@@ -36,8 +36,19 @@ describe('wecom commands', () => {
   });
 
   it('/stop reports whether a run was interrupted', async () => {
-    const d = deps({ activeRuns: { interrupt: () => true } as unknown as WecomCommandDeps['activeRuns'] });
+    const handle = { interrupted: false, run: { stop: vi.fn(async () => {}), waitForExit: vi.fn(async () => true) } };
+    const d = deps({ activeRuns: { get: () => handle, unregister: vi.fn() } as unknown as WecomCommandDeps['activeRuns'] });
     expect(await handleWecomCommand('/stop', d)).toContain('已中断');
+    expect(handle.run.waitForExit).toHaveBeenCalled();
+    expect(d.activeRuns.unregister).toHaveBeenCalled();
+  });
+
+  it('/stop does not claim success when terminating the process group fails', async () => {
+    const handle = { interrupted: false, run: { stop: vi.fn(async () => { throw new Error('EPERM'); }) } };
+    const unregister = vi.fn();
+    const d = deps({ activeRuns: { get: () => handle, unregister } as unknown as WecomCommandDeps['activeRuns'] });
+    expect(await handleWecomCommand('/stop', d)).toContain('停止任务失败');
+    expect(unregister).not.toHaveBeenCalled();
   });
 
   it('/status shows agent, cwd, and scope', async () => {

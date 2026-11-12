@@ -32,6 +32,12 @@ function factoryOutcome(ok: boolean): ValidationTransportFactory {
 }
 
 describe('profile create (wecom)', () => {
+  it('rejects an existing profile before requesting QR or manual credentials', async () => {
+    const root = await makeRoot();
+    await runProfileCreate('wx', { rootDir: root, channel: 'wecom', wecomBotId: 'bot', wecomSecret: 'secret', wecomValidationFactory: factoryOutcome(true) });
+    await expect(runProfileCreate('wx', { rootDir: root, channel: 'wecom' })).rejects.toThrow('profile already exists');
+  });
+
   it('creates a wecom profile after credential validation succeeds', async () => {
     const root = await makeRoot();
     await runProfileCreate('wx', {

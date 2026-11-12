@@ -63,6 +63,7 @@ describe('WeCom adapter routing', () => {
     try {
       adapter.run({ runId: 'wecom', prompt: 'hello', cwd: '/tmp' });
       const [,, options] = spawnMock.spawnProcess.mock.calls[0]!;
+      expect(options.detached).toBe(process.platform !== 'win32');
       expect(options.env.WECOM_CLI_CONFIG_DIR).toBe(configDir);
       expect(options.env.WECOM_CHANNEL_PROFILE).toBe('wx');
       expect(options.env.LARK_CHANNEL).toBeUndefined();
@@ -83,6 +84,22 @@ describe('WeCom adapter routing', () => {
 });
 
 describe('ClaudeAdapter system prompt wiring', () => {
+  it('finishes reading when a stopped process exited before the stream was consumed', async () => {
+    const child = fakeChild();
+    child.exitCode = 1;
+    spawnMock.spawnProcess.mockReturnValue(child);
+    const run = new ClaudeAdapter().run({ runId: 'already-exited', prompt: 'test', cwd: '/tmp' });
+    let finished = false;
+    const consumed = (async () => { for await (const _event of run.events) { /* drain */ } finished = true; })();
+    try {
+      await vi.waitFor(() => expect(finished).toBe(true));
+      await consumed;
+    } finally {
+      child.stdout.end();
+      child.emit('close', 1);
+    }
+  });
+
   it('appends the identity-aware bridge system prompt via a temp file after setBotIdentity', async () => {
     const child = fakeChild();
     spawnMock.spawnProcess.mockReturnValue(child);

@@ -75,6 +75,10 @@ export class WecomBridge {
   private stopped = false;
   private readonly runTasks = new Map<string, Set<Promise<void>>>();
   private readonly resetting = new Set<string>();
+  private readonly queueTails = new Map<string, Promise<void>>();
+  private readonly generations = new Map<string, number>();
+  private readonly recentAttachments = new Map<string, Map<string, AgentAttachment[]>>();
+  private readonly pendingText = new Map<string, { message: WecomMessage; generation: number; expiresAt: number }>();
 
   constructor(deps: WecomBridgeDeps) {
     this.deps = deps;
@@ -94,6 +98,7 @@ export class WecomBridge {
   stop(): void {
     this.running = false;
     this.stopped = true;
+    this.recentAttachments.clear();
     this.deps.transport.stop();
   }
 
@@ -110,6 +115,9 @@ export class WecomBridge {
     }
     if (inbound.kind !== 'message') return;
     const message = inbound.message;
+    log.info('wecom', 'message received', { msgType: message.msgType, msgId: message.msgId,
+      textLength: message.text.length, mediaCount: message.mediaRefs.length,
+      bodyKeys: Object.keys(frame.body ?? {}) });
     if (message.isEmpty || this.isSeen(message.msgId)) return;
     await this.handleMessage(message);
   }
@@ -179,13 +187,24 @@ export class WecomBridge {
 
   /** Run one message through commands or the shared pipeline and reply. */
   private async handleMessage(message: WecomMessage): Promise<void> {
+    const receivedAt = performance.now();
     const access = this.decideAccess(message);
     const scopeId = this.scopeId(message);
+    const generation = this.generations.get(scopeId) ?? 0;
 
     // Commands are intercepted before the access gate for help/status? No —
     // gate first, then commands (admin commands need isAdminUser).
     if (!access.ok) {
       log.info('wecom', 'access denied', { reason: access.reason, from: message.fromUserId });
+      return;
+    }
+
+    // WeCom can deliver the text callback just before the previously uploaded file.
+    const batchKey = JSON.stringify([scopeId, message.fromUserId]);
+    const pending = this.pendingText.get(batchKey);
+    if (message.mediaRefs.length && !message.text.trim() && pending?.generation === generation && performance.now() < pending.expiresAt) {
+      pending.message.mediaRefs.push(...message.mediaRefs);
+      log.info('wecom', 'attachment merged into pending text', { msgId: message.msgId });
       return;
     }
 
@@ -203,6 +222,10 @@ export class WecomBridge {
       return;
     }
     const resetting = /^\/(new|clear|reset)(?:\s|$)/.test(message.text.trim());
+    if (resetting || /^\/(stop|中断)(?:\s|$)/.test(message.text.trim())) {
+      this.generations.set(scopeId, (this.generations.get(scopeId) ?? 0) + 1);
+      if (resetting) this.recentAttachments.delete(scopeId);
+    }
     let commandReply: string | undefined;
     if (resetting) {
       this.resetting.add(scopeId);
@@ -232,20 +255,54 @@ export class WecomBridge {
     if (this.stopped) return;
     const tasks = this.runTasks.get(scopeId) ?? new Set<Promise<void>>();
     this.runTasks.set(scopeId, tasks);
-    const task = this.runMessage(message, scopeId, access);
+    const cancelled = () => this.stopped || this.resetting.has(scopeId)
+      || (this.generations.get(scopeId) ?? 0) !== generation;
+    const previous = this.queueTails.get(scopeId) ?? Promise.resolve();
+    const batch = { message, generation, expiresAt: receivedAt + 500 };
+    const waitForMedia = message.mediaRefs.length === 0;
+    if (waitForMedia) this.pendingText.set(batchKey, batch);
+    const ready = waitForMedia ? new Promise<void>((resolve) => setTimeout(() => {
+      if (this.pendingText.get(batchKey) === batch) this.pendingText.delete(batchKey);
+      resolve();
+    }, Math.max(0, batch.expiresAt - performance.now()))) : Promise.resolve();
+    const task = previous.catch(() => {}).then(async () => {
+      await ready;
+      if (!cancelled()) await this.runMessage(message, scopeId, access, cancelled);
+    });
+    this.queueTails.set(scopeId, task);
     tasks.add(task);
     try {
       await task;
     } finally {
       tasks.delete(task);
+      if (this.queueTails.get(scopeId) === task) this.queueTails.delete(scopeId);
       if (tasks.size === 0) this.runTasks.delete(scopeId);
     }
   }
 
-  /** Execute an authorized message; scopeId identifies its session and access its policy decision. */
-  private async runMessage(message: WecomMessage, scopeId: string, access: AccessDecision): Promise<void> {
-    const attachments = await this.buildAttachments(message);
-    if (this.stopped || this.resetting.has(scopeId)) return;
+  /** Execute message in scopeId with its access decision; cancelled guards stop/reset during preparation. */
+  private async runMessage(message: WecomMessage, scopeId: string, access: AccessDecision, cancelled: () => boolean): Promise<void> {
+    let attachments = this.recentAttachments.get(scopeId)?.get(message.fromUserId) ?? [];
+    if (message.mediaRefs.length) {
+      attachments = await this.buildAttachments(message);
+      if (cancelled()) return;
+      const bySender = this.recentAttachments.get(scopeId) ?? new Map<string, AgentAttachment[]>();
+      bySender.set(message.fromUserId, attachments);
+      this.recentAttachments.set(scopeId, bySender);
+    }
+    if (cancelled()) return;
+    const attachmentErrors = attachments.filter((attachment) => attachment.decision !== 'accepted');
+    if (message.mediaRefs.length && attachmentErrors.length) {
+      await this.deps.sender.reply(message.reqId, '附件下载失败，无法读取你上传的文件。请重新发送附件；不会改用其他在线表格。');
+      return;
+    }
+    // Failed previous uploads are context, not required inputs for every subsequent request.
+    // Do not fall back to older successful files or analyze a partially downloaded batch.
+    if (attachmentErrors.length) attachments = [];
+    if (message.mediaRefs.length && !message.text.trim()) {
+      await this.deps.sender.reply(message.reqId, `已收到附件：${attachments.map((item) => item.originalName).join('、')}。请发送处理要求。`);
+      return;
+    }
     const scope: ScopeContext = {
       source: 'im',
       actorId: message.fromUserId,
@@ -258,13 +315,16 @@ export class WecomBridge {
       return;
     }
     const outputDir = await createOutputDir(workspace.cwdRealpath);
+    if (cancelled()) return;
     // Escape tag delimiters in JSON data so user text cannot forge bridge metadata.
     const context = JSON.stringify({ channel: 'wecom', chatId: message.chatType === 'dm' ? message.fromUserId : message.chatId,
       chatType: message.chatType, senderId: message.fromUserId, botId: this.deps.profileConfig.wecom?.botId, outputDir }).replace(/</g, '\\u003c');
-    const userInput = JSON.stringify({ text: message.text || '(用户发送了附件)', attachments }).replace(/</g, '\\u003c');
+    const userInput = JSON.stringify({ text: message.text || '(用户发送了附件)', attachments, attachmentErrors }).replace(/</g, '\\u003c');
     const prompt = `<bridge_context>\n${context}\n</bridge_context>\n<user_input>\n${userInput}\n</user_input>`;
+    log.info('wecom', 'message prepared', { msgId: message.msgId, attachmentCount: attachments.length });
 
     const result = await startRunFlow({
+      cancelled,
       scopeId,
       scope,
       prompt,
@@ -280,19 +340,30 @@ export class WecomBridge {
       observability: { profile: 'wecom', agent: this.deps.capability.agentId, source: 'wecom', stage: 'im' },
     });
 
+    if (cancelled()) {
+      if (result.ok) await result.execution.stop();
+      return;
+    }
     if (!result.ok) {
       await this.deps.sender.reply(message.reqId, result.rejectReason.userVisible);
       return;
     }
 
-    const state = await this.streamOrFinalReply(message, result.execution.subscribe(), scopeId, result.policy);
+    let state: RunState;
+    try {
+      state = await this.streamOrFinalReply(message, result.execution.subscribe(), scopeId, result.policy);
+    } catch (err) {
+      // The first ACK may fail before the lazy event consumer starts its cleanup loop.
+      await result.execution.stop();
+      throw err;
+    }
     const target = message.chatType === 'dm' ? message.fromUserId : message.chatId;
-    if (target && state.terminal === 'done' && !this.stopped && !this.resetting.has(scopeId)) {
+    if (target && state.terminal === 'done' && !cancelled()) {
       const delivery = await deliverArtifacts({
         cwd: result.policy.cwdRealpath, outputDir, finalText: state.finalText ?? renderText(state),
-        target, sender: this.deps.sender, stopped: () => this.stopped || this.resetting.has(scopeId),
+        target, sender: this.deps.sender, stopped: cancelled,
       });
-      if (delivery.failed.length && !this.stopped && !this.resetting.has(scopeId)) {
+      if (delivery.failed.length && !cancelled()) {
         await this.deps.sender.send(target, `部分文件未能自动回传：\n${delivery.failed.join('\n')}`);
       }
     }
@@ -300,7 +371,10 @@ export class WecomBridge {
 
   /** Download inbound media into accepted AgentAttachments. */
   private async buildAttachments(message: WecomMessage): Promise<AgentAttachment[]> {
-    if (message.mediaRefs.length === 0 || !this.deps.mediaDir) return [];
+    if (message.mediaRefs.length === 0) return [];
+    if (!this.deps.mediaDir) return message.mediaRefs.map((media) => ({
+      kind: media.type, requiredness: 'required', decision: 'rejected', rejectionReason: 'media directory unavailable',
+    }));
     const dir = this.deps.mediaDir;
     await mkdir(dir, { recursive: true });
     const out: AgentAttachment[] = [];
@@ -323,6 +397,8 @@ export class WecomBridge {
         });
       } catch (err) {
         log.warn('wecom', 'media download failed', { type: media.type, err: String(err) });
+        out.push({ kind: media.type, requiredness: 'required', decision: 'rejected',
+          originalName: media.ref.filename ?? media.ref.name, rejectionReason: 'media download failed' });
       }
     }
     return out;
@@ -351,6 +427,9 @@ export class WecomBridge {
     let state: RunState = initialState;
     let lastSentContent: string | undefined;
     let expired = false;
+
+    const initialAck = await this.deps.sender.replyStream(message.reqId, streamId, '正在处理，请稍候…', false);
+    expired = classifyStreamAck(initialAck.errcode) === 'expired';
 
     for await (const event of events) {
       recordRunSessionEvent({

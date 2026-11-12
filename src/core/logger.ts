@@ -431,6 +431,7 @@ function formatDurationMs(value: unknown): string | undefined {
   return rest > 0 ? `${minutes}m${rest}s` : `${minutes}m`;
 }
 
+/** Render already-sanitized fields without shortening diagnostic messages for the terminal. */
 function formatFields(fields: LogFields): string {
   const keys = Object.keys(fields);
   if (keys.length === 0) return '';
@@ -440,13 +441,13 @@ function formatFields(fields: LogFields): string {
     if (v === undefined || v === null) continue;
     if (k === 'stack') continue; // skip in stdout, kept in JSON
     if (typeof v === 'string') {
-      parts.push(`${k}=${v.length > 80 ? `${v.slice(0, 80)}…` : v}`);
+      parts.push(`${k}=${v}`);
     } else if (typeof v === 'number' || typeof v === 'boolean') {
       parts.push(`${k}=${v}`);
     } else {
       try {
         const s = JSON.stringify(v);
-        parts.push(`${k}=${s.length > 80 ? `${s.slice(0, 80)}…` : s}`);
+        parts.push(`${k}=${s}`);
       } catch {
         parts.push(`${k}=?`);
       }

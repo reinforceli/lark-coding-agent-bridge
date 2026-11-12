@@ -127,6 +127,11 @@ export async function runProfileCreate(
   const configFile = resolveAppPaths({ rootDir }).configFile;
   const isWecom = opts.channel === 'wecom';
 
+  // Avoid creating a remote robot only to discover a duplicate local profile afterwards.
+  if (isWecom && (await loadRootConfig(configFile))?.profiles[name]) {
+    throw new Error(`profile already exists: ${name}`);
+  }
+
   // Validate WeCom credentials OUTSIDE the config lock (network handshake).
   const wecom = isWecom
     ? await runWecomRegistrationWizard({

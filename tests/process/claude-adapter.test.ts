@@ -1,7 +1,7 @@
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ClaudeAdapter } from '../../src/agent/claude/adapter.js';
 import type { AgentEvent } from '../../src/agent/types.js';
 
@@ -13,6 +13,41 @@ interface FakeBinary {
 
 describe('ClaudeAdapter process contract', () => {
   const cleanup: string[] = [];
+
+  it('drains a run stopped before the first stdout event', async () => {
+    const fake = await createFakeClaude({ lines: [], exitDelayMs: 60_000 });
+    cleanup.push(fake.dir);
+    const run = new ClaudeAdapter({ binary: fake.path }).run({ runId: 'silent-stop', prompt: 'test', cwd: fake.dir });
+    let drained = false;
+    const consume = collect(run.events).then((events) => { drained = true; return events; });
+    try {
+      await vi.waitFor(async () => expect((await readRecord(fake.recordPath)).stdin).toBe('test'), { timeout: 5_000 });
+      await run.stop();
+      await vi.waitFor(() => expect(drained).toBe(true), { timeout: 2_000 });
+      expect(await consume).toEqual([{ type: 'done', terminationReason: 'interrupted' }]);
+    } finally { await run.stop(); }
+  });
+
+  it.skipIf(process.platform !== 'win32')('stops descendants holding stdout open and drains the event stream', async () => {
+    const fake = await createFakeClaude({
+      lines: [{ type: 'assistant', message: { content: [{ type: 'text', text: 'ready' }] } }],
+      exitDelayMs: 60_000, descendant: true,
+    });
+    cleanup.push(fake.dir);
+    const run = new ClaudeAdapter({ binary: fake.path }).run({ runId: 'tree-stop', prompt: 'test', cwd: fake.dir });
+    let drained = false;
+    const events: AgentEvent[] = [];
+    const consume = (async () => { for await (const event of run.events) events.push(event); drained = true; })();
+    try {
+      await vi.waitFor(() => expect(events).toContainEqual({ type: 'text', delta: 'ready' }), { timeout: 5_000 });
+      await run.stop();
+      expect(await run.waitForExit(2_000)).toBe(true);
+      await vi.waitFor(() => expect(drained).toBe(true), { timeout: 2_000 });
+      await consume;
+      expect(events).toContainEqual({ type: 'done', terminationReason: 'interrupted' });
+      expect(events.some((event) => event.type === 'error')).toBe(false);
+    } finally { await run.stop(); }
+  });
 
   afterEach(async () => {
     await Promise.all(
@@ -223,6 +258,8 @@ async function createFakeClaude(options: {
   stderr?: string;
   exitCode?: number;
   exitDelayMs?: number;
+  /** Spawn a long-lived descendant inheriting the output pipes to reproduce Windows stop hangs. */
+  descendant?: boolean;
 }): Promise<FakeBinary> {
   const dir = await mkdtemp(join(tmpdir(), 'claude-adapter-test-'));
   const path = join(dir, 'fake-claude.mjs');
@@ -232,6 +269,7 @@ async function createFakeClaude(options: {
     [
       '#!/usr/bin/env node',
       'import { writeFileSync, readFileSync } from "node:fs";',
+      'import { spawn } from "node:child_process";',
       'const argv = process.argv.slice(2);',
       'const spIdx = argv.indexOf("--append-system-prompt-file");',
       'const systemPrompt = spIdx !== -1 ? readFileSync(argv[spIdx + 1], "utf8") : null;',
@@ -252,6 +290,7 @@ async function createFakeClaude(options: {
       '    },',
       '  }));',
       `  const lines = ${JSON.stringify(options.lines)};`,
+      options.descendant ? '  spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit", windowsHide: true });' : '',
       '  for (const line of lines) console.log(JSON.stringify(line));',
       options.stderr ? `  process.stderr.write(${JSON.stringify(options.stderr)});` : '',
       `  setTimeout(() => process.exit(${options.exitCode ?? 0}), ${options.exitDelayMs ?? 0});`,

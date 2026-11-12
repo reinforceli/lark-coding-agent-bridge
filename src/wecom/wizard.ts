@@ -1,8 +1,10 @@
 import * as p from '@clack/prompts';
+import qrcode from 'qrcode-terminal';
 import type { WecomCredentials } from '../config/profile-schema';
 import { log } from '../core/logger';
 import { WECOM_DEFAULT_WS_URL } from './protocol';
 import { WecomTransport } from './transport';
+import { createWecomQrSession, waitForWecomQrCredentials } from './registration';
 
 /** Outcome of validating Smart-Robot credentials against the gateway. */
 export interface WecomValidation {
@@ -77,9 +79,22 @@ export async function runWecomRegistrationWizard(
   let secret = opts.secret?.trim();
   let ownerUserId = opts.ownerUserId?.trim();
 
+  if (!botId && !secret && isInteractive()) {
+    p.intro('企业微信 Smart Robot 接入');
+    const method = await p.select({ message: '选择机器人接入方式：', options: [
+      { value: 'qr', label: '扫码创建／接入智能机器人（推荐）' },
+      { value: 'manual', label: '手动填写 bot_id 和 secret' },
+    ] });
+    if (p.isCancel(method)) { p.cancel('已取消。'); throw new UserCancelledError('已取消启动。'); }
+    if (method === 'qr') {
+      const credentials = await scanWecomCredentials();
+      botId = credentials.botId;
+      secret = credentials.secret;
+    }
+  }
+
   if (!botId) {
     if (!isInteractive()) throw new Error('缺少 --wecom-bot-id；非交互模式无法输入');
-    p.intro('企业微信 Smart Robot 接入');
     const v = await p.text({ message: '输入 Smart Robot 的 bot_id：' });
     if (p.isCancel(v)) { p.cancel('已取消。'); throw new UserCancelledError('已取消启动。'); }
     botId = String(v).trim();
@@ -113,6 +128,31 @@ export async function runWecomRegistrationWizard(
     ...(url !== WECOM_DEFAULT_WS_URL ? { websocketUrl: url } : {}),
     ...(ownerUserId ? { ownerUserId } : {}),
   };
+}
+
+/** Display an official QR code and wait for approval; Ctrl+C cancels without persisting credentials. */
+async function scanWecomCredentials(): Promise<{ botId: string; secret: string }> {
+  const controller = new AbortController();
+  const cancel = (): void => controller.abort();
+  process.once('SIGINT', cancel);
+  process.once('SIGTERM', cancel);
+  try {
+    p.log.info('正在获取企业微信二维码…');
+    const session = await createWecomQrSession(controller.signal);
+    p.log.info('请使用企业微信扫码，在手机端创建或选择机器人并确认授权。');
+    qrcode.generate(session.authUrl, { small: true });
+    p.log.info(`终端二维码不清晰时，可打开此链接扫码：\n${session.pageUrl}`);
+    p.log.info('等待扫码确认（最多 5 分钟，Ctrl+C 取消）…');
+    const credentials = await waitForWecomQrCredentials(session, controller.signal);
+    p.log.success('扫码成功，已自动获取机器人凭证。');
+    return credentials;
+  } catch (err) {
+    if (controller.signal.aborted) throw new UserCancelledError('已取消扫码接入。');
+    throw err;
+  } finally {
+    process.removeListener('SIGINT', cancel);
+    process.removeListener('SIGTERM', cancel);
+  }
 }
 
 class UserCancelledError extends Error {
