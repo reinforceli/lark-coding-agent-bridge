@@ -574,3 +574,64 @@ describe('profile schema', () => {
     });
   });
 });
+
+describe('profile schema — channelKind (feishu/wecom)', () => {
+  it('defaults channelKind to feishu when absent', () => {
+    const cfg = createDefaultProfileConfig({ agentKind: 'claude', accounts: { app } });
+    expect(cfg.channelKind).toBe('feishu');
+    expect(cfg.wecom).toBeUndefined();
+  });
+
+  it('normalizes a wecom profile without requiring Lark app credentials', () => {
+    const cfg = normalizeProfileConfig({
+      schemaVersion: 2,
+      agentKind: 'claude',
+      channelKind: 'wecom',
+      wecom: { botId: 'wb1', secret: 'ws1' },
+    });
+    expect(cfg.channelKind).toBe('wecom');
+    expect(cfg.wecom).toEqual({ botId: 'wb1', secret: 'ws1' });
+    // accounts.app is a structural placeholder, not real credentials.
+    expect(cfg.accounts.app.id).toBe('');
+  });
+
+  it('keeps optional wecom overrides', () => {
+    const cfg = normalizeProfileConfig({
+      schemaVersion: 2,
+      agentKind: 'claude',
+      channelKind: 'wecom',
+      wecom: {
+        botId: 'wb1',
+        secret: 'ws1',
+        websocketUrl: 'wss://custom.example/ws',
+        deviceId: 'dev-1',
+      },
+    });
+    expect(cfg.wecom).toEqual({
+      botId: 'wb1',
+      secret: 'ws1',
+      websocketUrl: 'wss://custom.example/ws',
+      deviceId: 'dev-1',
+    });
+  });
+
+  it('rejects a wecom profile missing botId/secret', () => {
+    expect(() =>
+      normalizeProfileConfig({ schemaVersion: 2, agentKind: 'claude', channelKind: 'wecom' }),
+    ).toThrow(/wecom\.(botId|secret)/);
+    expect(() =>
+      normalizeProfileConfig({
+        schemaVersion: 2,
+        agentKind: 'claude',
+        channelKind: 'wecom',
+        wecom: { botId: 'wb1' },
+      }),
+    ).toThrow(/wecom\.(botId|secret)/);
+  });
+
+  it('still requires Lark app credentials for feishu profiles', () => {
+    expect(() =>
+      normalizeProfileConfig({ schemaVersion: 2, agentKind: 'claude', channelKind: 'feishu' }),
+    ).toThrow(/accounts\.app/);
+  });
+});

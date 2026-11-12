@@ -90,14 +90,38 @@ profile
   .option('--app-id <id>', 'use an existing Lark/Feishu app instead of QR app creation')
   .option('--app-secret <secret>', 'App Secret for --app-id; prefer interactive input on shared machines')
   .option('--tenant <tenant>', 'tenant for --app-id (feishu or lark; default feishu)')
+  .option('--channel <kind>', 'IM platform to bridge: feishu (default) or wecom')
+  .option('--wecom-bot-id <id>', 'WeCom Smart Robot bot_id (with --channel wecom)')
+  .option('--wecom-secret <secret>', 'WeCom Smart Robot secret; prefer interactive input on shared machines')
+  .option('--wecom-owner <userid>', 'WeCom userid of the owner/admin (bypasses access gating)')
+  .option('--wecom-ws-url <url>', 'override the WeCom Smart-Robot WebSocket gateway URL')
+  .option('--wecom-cli-config-dir <path>', 'bind an existing wecom-cli authorization directory')
   .action(async (name: string, opts: {
     agent?: string;
     workspace?: string;
     appId?: string;
     appSecret?: string;
     tenant?: string;
+    channel?: string;
+    wecomBotId?: string;
+    wecomSecret?: string;
+    wecomOwner?: string;
+    wecomWsUrl?: string;
+    wecomCliConfigDir?: string;
   }) => {
-    await runProfileCreate(name, opts);
+    await runProfileCreate(name, {
+      agent: opts.agent,
+      workspace: opts.workspace,
+      appId: opts.appId,
+      appSecret: opts.appSecret,
+      tenant: opts.tenant,
+      wecomBotId: opts.wecomBotId,
+      wecomSecret: opts.wecomSecret,
+      wecomOwner: opts.wecomOwner,
+      wecomWsUrl: opts.wecomWsUrl,
+      wecomCliConfigDir: opts.wecomCliConfigDir,
+      ...(opts.channel === 'wecom' ? { channel: 'wecom' as const } : opts.channel === 'feishu' ? { channel: 'feishu' as const } : {}),
+    });
   });
 
 profile

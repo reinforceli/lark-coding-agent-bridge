@@ -104,6 +104,30 @@ lark-channel-bridge restart --profile codex
 lark-channel-bridge status --profile codex
 ```
 
+### 企业微信（WeCom）桥接
+
+除了飞书，bridge 也支持通过企业微信「智能机器人」（Smart Robot，openws 长连接）接入本地 agent，无需公网回调地址。用 `profile create --channel wecom` 创建一个 WeCom profile：
+
+```bash
+lark-channel-bridge profile create wx --agent claude --channel wecom \
+  --wecom-bot-id <bot_id> --wecom-secret <secret> --wecom-owner <管理员 userid>
+lark-channel-bridge run --profile wx
+```
+
+创建时会与企业微信网关做一次 Smart Robot 订阅握手以校验凭据，校验通过才写入配置（凭据保存在 `0600` 权限的 `config.json` 中）。省略 `--wecom-*` 参数时，交互式终端会逐项提示输入。可选 `--wecom-ws-url` 覆盖默认网关地址。
+
+WeCom profile 复用会话、工作目录、多 profile 与 `run/ps/kill` 生命周期管理。当前桥接未实现企业微信交互卡片，命令为纯文本子集：`/help`、`/new`、`/stop`、`/status`、`/cd <绝对路径>`（仅管理员）。访问控制默认关闭：拥有者、管理员及已加入白名单的用户/群可用。图片与文件接收（含 AES 解密）与原生流式回复均已支持。流窗口过期后继续收集最终结果，并向私聊用户或原群聊主动发送；`/new` 会停止当前任务、等待旧事件处理结束，再清理会话；重启会先停止旧运行。
+
+Claude/Codex 的 WeCom profile 使用企业微信专用提示词和 CLI 环境。每条消息包含会话、发送者、附件本地路径和本次运行的 `outputDir`；不会注入飞书路由变量。企业微信业务操作使用 `wecom-cli`（需安装 ≥1.2.1 版本并授权），机器人 WebSocket 凭据与 CLI 授权分别管理。
+
+CLI 默认使用 `<profileDir>/wecom-cli` 独立授权目录。在宿主机设置 `WECOM_CLI_CONFIG_DIR` 为该绝对路径后执行 `wecom-cli auth init`，再用 `wecom-cli auth show --status` 检查。已有授权目录可在创建 profile 时通过 `--wecom-cli-config-dir <绝对路径>` 绑定，或设置 `wecom.cliConfigDir`；请确保授权属于预期的企业微信账号。桥接会清除继承的 `WECOM_CLI_ACCESS_TOKEN`，以该目录中的授权为准。
+
+产物自动回传：agent 将交付文件放入工作目录的 `.wecom-output/<本次运行标识>/`，或在最终回复中用 Markdown 链接引用工作目录内的文件。桥接会去重、上传并回发到原单聊/群聊；PNG/JPEG（≤10 MiB）作为图片，其他文件（≤20 MiB）作为文件。每轮最多自动回传 10 个文件；失败会给出提示。不会扫描整个工作目录，不发送越界路径、常见凭据文件或符号链接指向的外部文件；停止/重置过程中不继续发送。
+
+媒体下载只连接 DNS 校验通过的固定 IP，保留原域名的 Host 与 TLS 证书校验，拒绝内网/保留地址及重定向，避免校验后再次解析 DNS。下载有 30 秒请求超时和大小限制。
+
+当前边界：同一会话运行中收到的新任务会被拒绝，尚未实现飞书式消息排队和企业微信交互卡片。WeCom WebSocket secret 目前以明文保存在配置文件中（`0600` 是文件权限，不是加密，Windows 访问控制还取决于 ACL）；CLI 凭据由 `wecom-cli` 自行管理。本地模拟测试不能替代真实机器人联调，部署前仍需验证凭据、单聊/群聊、附件、产物回传和停止/重启。产物目录保留在工作目录中，可在确认交付后自行清理。
+
 ## 命令速查
 
 ### 宿主 CLI

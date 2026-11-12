@@ -5,10 +5,11 @@ import type { AgentAdapter } from '../agent/types';
 import type { AppPaths } from '../config/app-paths';
 import type { AgentKind, ProfileConfig } from '../config/profile-schema';
 import type { AcquiredRuntimeLock } from './locks';
+import { join, resolve } from 'node:path';
 
 /**
- * Build the agent adapter for a profile, wiring its per-profile lark-channel env
- * (so spawned agent processes see this profile's LARKSUITE_CLI_CONFIG_DIR etc.).
+ * Build the agent adapter for profileConfig, binding appPaths to the selected
+ * platform's CLI environment (Feishu or WeCom) without mixing authorization directories.
  * Shared by the foreground run path and the supervisor so both produce an
  * identically-configured adapter. Each profile MUST get its own adapter — the
  * adapter stores bot identity on itself (see `setBotIdentity`).
@@ -21,6 +22,10 @@ export function createRuntimeAgent(
     },
 ): AgentAdapter {
   const larkChannelConfigPath = appPaths.configPath ?? appPaths.configFile;
+  const wecomChannel = profileConfig.channelKind === 'wecom' ? {
+    profile: appPaths.profile ?? 'default',
+    configDir: resolve(profileConfig.wecom?.cliConfigDir ?? join(appPaths.profileDir, 'wecom-cli')),
+  } : undefined;
   const larkChannel =
     appPaths.rootDir && appPaths.profile
       ? {
@@ -46,10 +51,10 @@ export function createRuntimeAgent(
       ignoreUserConfig: codex.ignoreUserConfig === true,
       ignoreRules: codex.ignoreRules !== false,
       sandbox: profileConfig.sandbox.defaultMode,
-      larkChannel,
+      ...(wecomChannel ? { wecomChannel } : { larkChannel }),
     });
   }
-  return new ClaudeAdapter({ larkChannel });
+  return new ClaudeAdapter(wecomChannel ? { wecomChannel } : { larkChannel });
 }
 
 export async function checkRuntimeAgentAvailability(agent: AgentAdapter): Promise<AgentAvailability> {

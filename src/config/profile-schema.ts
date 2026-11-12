@@ -14,8 +14,34 @@ import {
 } from './permissions';
 
 export type AgentKind = 'claude' | 'codex';
+/** Which IM platform a profile bridges. Defaults to `'feishu'`. */
+export type ChannelKind = 'feishu' | 'wecom';
 export type SandboxMode = CodexSandboxMode;
 export type { AccessMode, PermissionConfig, PermissionSource };
+
+/**
+ * WeCom "Smart Robot" credentials for a `channelKind: 'wecom'` profile.
+ * `botId` + `secret` come from the Smart Robot's openws config; the WebSocket
+ * gateway is overridden only for non-default deployments.
+ */
+export interface WecomCredentials {
+  /** Smart Robot `bot_id`. */
+  botId: string;
+  /** Smart Robot `secret`. */
+  secret: string;
+  /** WebSocket gateway override. Defaults to the Smart-Robot openws URL. */
+  websocketUrl?: string;
+  /** Stable device id for the subscribe handshake; generated when absent. */
+  deviceId?: string;
+  /**
+   * WeCom userid of the bot's owner. Like the Feishu app creator, this user
+   * bypasses all access gating and can run admin commands, and can never be
+   * locked out.
+   */
+  ownerUserId?: string;
+  /** Absolute CLI authorization directory; defaults to <profileDir>/wecom-cli. */
+  cliConfigDir?: string;
+}
 
 export interface ProfileAccess {
   allowedUsers: string[];
@@ -145,11 +171,15 @@ export interface LarkCliConfig {
 export interface ProfileConfig {
   schemaVersion: 2;
   agentKind: AgentKind;
+  /** IM platform this profile bridges. Default 'feishu'. See {@link ChannelKind}. */
+  channelKind: ChannelKind;
   /** Deployment mode switch. Default 'personal'. See {@link ProfileMode}. */
   mode: ProfileMode;
   accounts: {
     app: AppCredentials;
   };
+  /** WeCom Smart-Robot credentials. Present only when channelKind is 'wecom'. */
+  wecom?: WecomCredentials;
   secrets?: SecretsConfig;
   preferences: Omit<AppPreferences, 'access' | 'requireMentionInGroup'>;
   access: ProfileAccess;
@@ -194,11 +224,16 @@ export interface RootConfig {
 
 export interface CreateDefaultProfileConfigInput {
   agentKind: AgentKind;
+  /** IM platform to bridge. Default 'feishu'. */
+  channelKind?: ChannelKind;
   /** Deployment mode. Default 'personal'. */
   mode?: ProfileMode;
-  accounts: {
+  /** Required for feishu profiles; omit for wecom profiles. */
+  accounts?: {
     app: AppCredentials;
   };
+  /** Required for wecom profiles. */
+  wecom?: WecomCredentials;
   preferences?: AppPreferences;
   access?: Partial<ProfileAccess>;
   sandbox?: Partial<SandboxConfig>;
@@ -223,8 +258,10 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   const raw = input as {
     schemaVersion?: unknown;
     agentKind?: unknown;
+    channelKind?: unknown;
     mode?: unknown;
     accounts?: unknown;
+    wecom?: unknown;
     secrets?: SecretsConfig;
     preferences?: (AppPreferences & { access?: Partial<ProfileAccess> }) | undefined;
     access?: Partial<ProfileAccess>;
@@ -251,7 +288,12 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   if (raw.agentKind !== 'claude' && raw.agentKind !== 'codex') {
     throw new Error('agentKind must be claude or codex');
   }
-  const accounts = normalizeAccounts(raw.accounts);
+  const channelKind: ChannelKind = raw.channelKind === 'wecom' ? 'wecom' : 'feishu';
+  const wecom = channelKind === 'wecom' ? normalizeWecom(raw.wecom) : undefined;
+  // WeCom profiles carry no Lark app; keep `accounts.app` structurally present
+  // (the Feishu code paths that read it never run for a wecom profile) so the
+  // shared ProfileConfig type stays non-breaking across the codebase.
+  const accounts = channelKind === 'wecom' ? wecomPlaceholderAccounts() : normalizeAccounts(raw.accounts);
   if (raw.agentKind === 'codex' && !raw.codex) {
     throw new Error('codex profile requires codex configuration');
   }
@@ -274,8 +316,10 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   return {
     schemaVersion: 2,
     agentKind: raw.agentKind,
+    channelKind,
     mode: raw.mode === 'team' ? 'team' : 'personal',
     accounts,
+    ...(wecom ? { wecom } : {}),
     ...(raw.secrets ? { secrets: raw.secrets } : {}),
     preferences,
     access,
@@ -314,6 +358,48 @@ function normalizeAccounts(input: unknown): ProfileConfig['accounts'] {
       tenant: app.tenant,
     },
   };
+}
+
+/**
+ * Validate WeCom Smart-Robot credentials. `botId` and `secret` are mandatory;
+ * `websocketUrl`/`deviceId` are optional overrides.
+ */
+function normalizeWecom(input: unknown): WecomCredentials {
+  if (!input || typeof input !== 'object') {
+    throw new Error('wecom.botId and wecom.secret are required for a wecom profile');
+  }
+  const raw = input as {
+    botId?: unknown;
+    secret?: unknown;
+    websocketUrl?: unknown;
+    deviceId?: unknown;
+    ownerUserId?: unknown;
+    cliConfigDir?: unknown;
+  };
+  if (typeof raw.botId !== 'string' || !raw.botId.trim() || typeof raw.secret !== 'string' || !raw.secret.trim()) {
+    throw new Error('wecom.botId and wecom.secret are required for a wecom profile');
+  }
+  return {
+    botId: raw.botId.trim(),
+    secret: raw.secret.trim(),
+    ...(typeof raw.cliConfigDir === 'string' && raw.cliConfigDir.trim() ? { cliConfigDir: raw.cliConfigDir.trim() } : {}),
+    ...(typeof raw.websocketUrl === 'string' && raw.websocketUrl.trim()
+      ? { websocketUrl: raw.websocketUrl.trim() }
+      : {}),
+    ...(typeof raw.deviceId === 'string' && raw.deviceId.trim() ? { deviceId: raw.deviceId.trim() } : {}),
+    ...(typeof raw.ownerUserId === 'string' && raw.ownerUserId.trim()
+      ? { ownerUserId: raw.ownerUserId.trim() }
+      : {}),
+  };
+}
+
+/**
+ * Structural stand-in for `accounts.app` on a WeCom profile. The Feishu
+ * credential-resolution paths never run for wecom, so the values are inert;
+ * this only keeps the shared ProfileConfig shape non-optional for `app`.
+ */
+function wecomPlaceholderAccounts(): ProfileConfig['accounts'] {
+  return { app: { id: '', secret: '', tenant: 'feishu' } };
 }
 
 function normalizePreferences(

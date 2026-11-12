@@ -1,10 +1,12 @@
 import { existsSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { mkdir, realpath, rm } from 'node:fs/promises';
 import { resolveAppPaths } from '../../config/app-paths';
 import { paths } from '../../config/paths';
 import {
   loadRootConfig,
   agentKindFromString,
+  createRootConfig,
   formatRootConfig,
   hasPermissionDefaultsMigration,
   markPermissionDefaultsMigration,
@@ -15,13 +17,20 @@ import {
   withConfigFileLock,
   writeActiveProfile,
 } from '../../config/profile-store';
-import type { RootConfig } from '../../config/profile-schema';
+import {
+  createDefaultProfileConfig,
+  type ChannelKind,
+  type RootConfig,
+  type WecomCredentials,
+} from '../../config/profile-schema';
 import { resolveAppSecret } from '../../config/secret-resolver';
 import { writeFileAtomic } from '../../platform/atomic-write';
 import { acquireProfileRuntimeLock, checkRuntimeLock } from '../../runtime/locks';
 import { readAndPrune } from '../../runtime/registry';
 import { listAllProfiles } from '../../runtime/profile-discovery';
 import { resolveProfileRuntime } from '../../runtime/profile-runtime';
+import { runWecomRegistrationWizard } from '../../wecom/wizard';
+import type { ValidationTransportFactory } from '../../wecom/wizard';
 
 export interface ProfileCommandOptions {
   rootDir?: string;
@@ -33,6 +42,16 @@ export interface ProfileCreateOptions extends ProfileCommandOptions {
   appId?: string;
   appSecret?: string;
   tenant?: string;
+  /** IM platform to bridge: 'feishu' (default) or 'wecom'. */
+  channel?: ChannelKind;
+  wecomBotId?: string;
+  wecomSecret?: string;
+  wecomOwner?: string;
+  wecomWsUrl?: string;
+  /** Existing wecom-cli authorization directory to bind to this profile. */
+  wecomCliConfigDir?: string;
+  /** Injectable for tests; forwards to the WeCom credential-validation wizard. */
+  wecomValidationFactory?: ValidationTransportFactory;
 }
 
 export interface ProfileRemoveOptions extends ProfileCommandOptions {
@@ -106,6 +125,19 @@ export async function runProfileCreate(
 ): Promise<void> {
   const rootDir = opts.rootDir ?? paths.rootDir;
   const configFile = resolveAppPaths({ rootDir }).configFile;
+  const isWecom = opts.channel === 'wecom';
+
+  // Validate WeCom credentials OUTSIDE the config lock (network handshake).
+  const wecom = isWecom
+    ? await runWecomRegistrationWizard({
+        botId: opts.wecomBotId,
+        secret: opts.wecomSecret,
+        ownerUserId: opts.wecomOwner,
+        websocketUrl: opts.wecomWsUrl,
+        ...(opts.wecomValidationFactory ? { factory: opts.wecomValidationFactory } : {}),
+      })
+    : undefined;
+
   await withConfigFileLock(configFile, async () => {
     const root = await loadRootConfig(configFile);
     const existing = root?.profiles[name];
@@ -122,6 +154,11 @@ export async function runProfileCreate(
       throw new Error(`profile already exists: ${name}`);
     }
 
+    if (isWecom) {
+      await createWecomProfile(name, root, configFile, rootDir, opts, wecom!);
+      return;
+    }
+
     await resolveProfileRuntime({
       config: configFile,
       profile: name,
@@ -134,6 +171,48 @@ export async function runProfileCreate(
     });
   });
   console.log(`已创建 profile: ${name}`);
+}
+
+/**
+ * Persist a WeCom profile into the root config: create its profile + default
+ * workspace dirs, build the profile config with the validated Smart-Robot
+ * credentials, and mark it active when it's the first profile.
+ */
+async function createWecomProfile(
+  name: string,
+  root: RootConfig | undefined,
+  configFile: string,
+  rootDir: string,
+  opts: ProfileCreateOptions,
+  wecom: WecomCredentials,
+): Promise<void> {
+  const agentKind = agentKindFromString(opts.agent) ?? 'claude';
+  const appPaths = resolveAppPaths({ rootDir, profile: name });
+  await mkdir(appPaths.profileDir, { recursive: true });
+  await mkdir(appPaths.defaultWorkspaceDir, { recursive: true, mode: 0o700 });
+  const workspace = opts.workspace ?? (await realpath(appPaths.defaultWorkspaceDir));
+
+  const profileConfig = buildWecomConfig(agentKind, {
+    ...wecom,
+    ...(opts.wecomCliConfigDir ? { cliConfigDir: resolve(opts.wecomCliConfigDir) } : {}),
+  });
+  profileConfig.workspaces.default = workspace;
+
+  const nextRoot: RootConfig = root
+    ? { ...root, profiles: { ...root.profiles, [name]: profileConfig } }
+    : createRootConfig(name, profileConfig);
+  await saveRootConfig(markPermissionDefaultsMigration(nextRoot, name), configFile);
+  if (!root) await writeActiveProfile(rootDir, name);
+}
+
+/** Build a WeCom ProfileConfig from validated credentials. */
+function buildWecomConfig(agentKind: 'claude' | 'codex', wecom: WecomCredentials) {
+  return createDefaultProfileConfig({
+    agentKind,
+    channelKind: 'wecom',
+    wecom,
+    ...(agentKind === 'codex' ? { codex: { binaryPath: process.env.LARK_CHANNEL_CODEX_BIN ?? 'codex' } } : {}),
+  });
 }
 
 export async function runProfileUse(

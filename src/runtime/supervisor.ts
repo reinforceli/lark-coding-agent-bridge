@@ -4,6 +4,7 @@ import type { Controls } from '../commands';
 import type { AppPaths } from '../config/app-paths';
 import { isComplete, type AppConfig } from '../config/schema';
 import type { AgentKind, ProfileConfig } from '../config/profile-schema';
+import { startWecomBridge as realStartWecomBridge, type WecomHandle } from '../wecom/runtime';
 import type { AgentAdapter } from '../agent/types';
 import { log } from '../core/logger';
 import { refreshOwnerControls } from '../policy/owner';
@@ -32,6 +33,7 @@ import {
 } from './registry';
 
 type StartChannelFn = typeof realStartChannel;
+type StartWecomBridgeFn = typeof realStartWecomBridge;
 
 export interface SupervisorOptions {
   /** Root config path (config.json). */
@@ -40,6 +42,8 @@ export interface SupervisorOptions {
   rootDir?: string;
   /** Injectable for tests (defaults to the real startChannel). */
   startChannelFn?: StartChannelFn;
+  /** Injectable for tests (defaults to the real WeCom bridge launcher). */
+  startWecomBridgeFn?: StartWecomBridgeFn;
   /** Run lark-cli preflight per profile (default true; tests pass false). */
   runPreflight?: boolean;
 }
@@ -60,7 +64,10 @@ export interface ManagedStatus {
  * (no process.exit) so the supervisor keeps hosting the others.
  */
 class ManagedProfile {
+  /** Feishu bridge — set only for `channelKind: 'feishu'` profiles. */
   bridge!: BridgeChannel;
+  /** WeCom bridge handle — set only for `channelKind: 'wecom'` profiles. */
+  wecomHandle?: WecomHandle;
   controls!: Controls;
   locks: AcquiredRuntimeLock[] = [];
   entry!: ProcessEntry;
@@ -78,14 +85,27 @@ class ManagedProfile {
     private sessionCatalog: SessionCatalog,
     private workspaces: WorkspaceStore,
     private startChannelFn: StartChannelFn,
+    private startWecomBridgeFn: StartWecomBridgeFn,
     private onExitCommand: (profile: string) => void,
   ) {}
 
+  /** True when this profile bridges WeCom rather than Feishu. */
+  private get isWecom(): boolean {
+    return this.profileConfig.channelKind === 'wecom';
+  }
+
+  /**
+   * Dedup/lock key: Feishu profiles dedup by app id; WeCom profiles by bot id
+   * (their `accounts.app` is an inert placeholder). Prefixed so a bot id can
+   * never collide with an app id.
+   */
   get appId(): string {
+    if (this.isWecom) return `wecom:${this.profileConfig.wecom?.botId ?? ''}`;
     return this.cfg.accounts.app.id;
   }
 
   get botName(): string | undefined {
+    if (this.isWecom) return this.profileConfig.wecom?.botId;
     return this.bridge?.channel.botIdentity?.name;
   }
 
@@ -111,16 +131,27 @@ class ManagedProfile {
         registryFile: this.appPaths.userRegistryFile,
       });
       this.controls = this.makeControls(this.appPaths, this.cfg, this.profileConfig);
-      this.bridge = await this.startChannelFn({
-        cfg: this.cfg,
-        agent: this.agent,
-        sessions: this.sessions,
-        sessionCatalog: this.sessionCatalog,
-        workspaces: this.workspaces,
-        controls: this.controls,
-        appPaths: this.appPaths,
-      });
-      const botName = this.bridge.channel.botIdentity?.name;
+      if (this.isWecom) {
+        this.wecomHandle = await this.startWecomBridgeFn({
+          profileConfig: this.profileConfig,
+          agent: this.agent,
+          sessions: this.sessions,
+          sessionCatalog: this.sessionCatalog,
+          workspaces: this.workspaces,
+          appPaths: this.appPaths,
+        });
+      } else {
+        this.bridge = await this.startChannelFn({
+          cfg: this.cfg,
+          agent: this.agent,
+          sessions: this.sessions,
+          sessionCatalog: this.sessionCatalog,
+          workspaces: this.workspaces,
+          controls: this.controls,
+          appPaths: this.appPaths,
+        });
+      }
+      const botName = this.botName;
       if (botName) {
         await updateEntry(this.entry.id, { botName }, this.appPaths.userRegistryFile).catch((err) =>
           log.warn('registry', 'update-failed', { step: 'botName', err: String(err) }),
@@ -137,9 +168,15 @@ class ManagedProfile {
 
   async stop(): Promise<void> {
     try {
-      await this.bridge?.disconnect();
+      if (this.isWecom) {
+        await this.wecomHandle?.disconnect();
+      } else {
+        await this.bridge?.disconnect();
+      }
     } catch (err) {
       log.warn('supervisor', 'disconnect-failed', { profile: this.profile, err: String(err) });
+      // Keep WeCom locks held if an agent could still be modifying its workspace.
+      if (this.isWecom) throw err;
     }
     if (this.entry) {
       await unregister(this.entry.id, this.appPaths.userRegistryFile).catch(() => undefined);
@@ -281,6 +318,10 @@ export class Supervisor {
     return this.opts.startChannelFn ?? realStartChannel;
   }
 
+  private get startWecomBridgeFn(): StartWecomBridgeFn {
+    return this.opts.startWecomBridgeFn ?? realStartWecomBridge;
+  }
+
   isOnline(profile: string): boolean {
     return this.managed.has(profile);
   }
@@ -307,16 +348,24 @@ export class Supervisor {
       allowBootstrap: false,
     });
     const { cfg, appPaths, profileConfig, configPath } = runtime;
-    if (!isComplete(cfg)) throw new Error(`profile 配置不完整：${profile}`);
+    const isWecom = profileConfig.channelKind === 'wecom';
+    if (isWecom) {
+      if (!profileConfig.wecom?.botId || !profileConfig.wecom?.secret) {
+        throw new Error(`profile 配置不完整（缺少 wecom.botId/secret）：${profile}`);
+      }
+    } else if (!isComplete(cfg)) {
+      throw new Error(`profile 配置不完整：${profile}`);
+    }
 
-    // Dedupe by app id — two channels for one app fight over event routing.
+    // Dedupe by app/bot id — two channels for one identity fight over routing.
     for (const m of this.managed.values()) {
-      if (m.appId === cfg.accounts.app.id) {
-        throw new Error(`该飞书应用已被 profile「${m.profile}」连接，不能重复上线`);
+      if (m.appId === (isWecom ? `wecom:${profileConfig.wecom?.botId}` : cfg.accounts.app.id)) {
+        throw new Error(`该应用已被 profile「${m.profile}」连接，不能重复上线`);
       }
     }
 
-    if (this.opts.runPreflight !== false) {
+    // Feishu-only preflight: WeCom Smart Robot has no lark-cli to check.
+    if (this.opts.runPreflight !== false && !isWecom) {
       await preFlightChecks({
         bridgeConfig: cfg,
         profileConfig,
@@ -355,6 +404,7 @@ export class Supervisor {
       sessionCatalog,
       workspaces,
       this.startChannelFn,
+      this.startWecomBridgeFn,
       (p) => void this.stopProfile(p).catch(() => undefined),
     );
     await managed.bringUp(new Date().toISOString());
@@ -366,14 +416,20 @@ export class Supervisor {
   async stopProfile(profile: string): Promise<void> {
     const managed = this.managed.get(profile);
     if (!managed) return;
-    this.managed.delete(profile);
     await managed.stop();
+    this.managed.delete(profile);
     log.info('supervisor', 'profile-offline', { profile });
   }
 
   async restartProfile(profile: string): Promise<void> {
     const managed = this.managed.get(profile);
     if (!managed) throw new Error(`profile 未在运行：${profile}`);
+    if (managed.wecomHandle) {
+      // WeCom permits one subscriber per bot: drain the old runtime before reconnecting.
+      await this.stopProfile(profile);
+      await this.startProfile(profile);
+      return;
+    }
     await managed.controls.restart();
   }
 

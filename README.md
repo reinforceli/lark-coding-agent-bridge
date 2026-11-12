@@ -104,6 +104,30 @@ lark-channel-bridge restart --profile codex
 lark-channel-bridge status --profile codex
 ```
 
+### WeCom (企业微信) bridging
+
+Beyond Feishu/Lark, the bridge can also connect a local agent to a WeCom **Smart Robot** over its openws long-lived WebSocket — no public callback endpoint required. Create a WeCom profile with `profile create --channel wecom`:
+
+```bash
+lark-channel-bridge profile create wx --agent claude --channel wecom \
+  --wecom-bot-id <bot_id> --wecom-secret <secret> --wecom-owner <admin userid>
+lark-channel-bridge run --profile wx
+```
+
+During creation the bridge performs a Smart-Robot subscribe handshake against the gateway to validate the credentials, and only writes the profile if validation passes (credentials are stored in the `0600`-permission `config.json`). Omit the `--wecom-*` flags in an interactive terminal to be prompted for each. `--wecom-ws-url` overrides the default gateway URL.
+
+WeCom profiles reuse session, working-directory, multi-profile, and `run/ps/kill` lifecycle management. This bridge does not yet implement WeCom interactive cards. Its text commands are `/help`, `/new`, `/stop`, `/status`, and `/cd <absolute path>` (admin only). Access is fail-closed, with owner/admin bypass and user/chat allowlists. Inbound images/files (with AES decryption) and native streaming are supported. Expired streams continue collecting the final result and proactively deliver it to the DM user or original group. `/new` stops the current run and drains old events before clearing sessions; restart stops the old runtime first.
+
+Claude/Codex WeCom profiles use a dedicated prompt and CLI environment, with per-message chat/sender context, local attachment paths, and an output directory. Feishu routing variables are removed. Business operations use `wecom-cli` (install version >=1.2.1 and authorize it separately from the WebSocket bot).
+
+The CLI defaults to `<profileDir>/wecom-cli`. On the host, set `WECOM_CLI_CONFIG_DIR` to that absolute directory, run `wecom-cli auth init`, then check `wecom-cli auth show --status`. To reuse an existing authorization, pass `--wecom-cli-config-dir <absolute path>` when creating the profile or set `wecom.cliConfigDir`. Verify the directory belongs to the intended account. Inherited `WECOM_CLI_ACCESS_TOKEN` overrides are removed so this binding takes precedence.
+
+Automatic artifact delivery collects files in `.wecom-output/<run-id>/` or local Markdown links in the final answer. It deduplicates, uploads, and sends them to the originating DM/group: PNG/JPEG up to 10 MiB as images, other files up to 20 MiB as files, at most 10 per run. Failures are reported. The bridge does not scan unrelated workspace files, send common credential files or paths outside the workspace, or continue sending during stop/reset. Output directories remain available for manual cleanup after delivery.
+
+Media downloads connect directly to a validated IP while preserving the original Host and TLS certificate verification. Private/reserved addresses and redirects are rejected, avoiding a second DNS lookup; requests have a 30-second timeout and size limits.
+
+Current limits: new tasks in an active scope are rejected rather than queued, and interactive cards are not implemented. The WebSocket secret remains plaintext in the config (`0600` is a permission, not encryption; Windows access also depends on ACLs); CLI credentials are managed by `wecom-cli`. Mock tests do not replace live-bot validation: verify credentials, DMs/groups, attachments, artifact delivery, and stop/restart before deployment.
+
 ## Commands
 
 ### Host CLI

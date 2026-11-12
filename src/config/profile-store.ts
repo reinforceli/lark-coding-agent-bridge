@@ -49,8 +49,10 @@ type StoredProfileConfig = Pick<
   ProfileConfig,
   | 'schemaVersion'
   | 'agentKind'
+  | 'channelKind'
   | 'mode'
   | 'accounts'
+  | 'wecom'
   | 'secrets'
   | 'preferences'
   | 'access'
@@ -88,8 +90,10 @@ function serializeProfileConfig(profile: ProfileConfig): StoredProfileConfig {
   return {
     schemaVersion: profile.schemaVersion,
     agentKind: profile.agentKind,
+    channelKind: profile.channelKind,
     mode: profile.mode,
     accounts: profile.accounts,
+    ...(profile.wecom ? { wecom: profile.wecom } : {}),
     ...(profile.secrets ? { secrets: profile.secrets } : {}),
     preferences: profile.preferences,
     access: profile.access,

@@ -18,6 +18,9 @@ import {
 } from '../../../src/agent/bridge-system-prompt';
 import { ClaudeAdapter } from '../../../src/agent/claude/adapter';
 import { CodexAdapter } from '../../../src/agent/codex/adapter';
+import { createRuntimeAgent } from '../../../src/runtime/agent-runtime';
+import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
+import { resolve } from 'node:path';
 
 interface FakeChild extends EventEmitter {
   pid: number;
@@ -43,6 +46,40 @@ function fakeChild(): FakeChild {
 
 beforeEach(() => {
   spawnMock.spawnProcess.mockReset();
+});
+
+describe('WeCom adapter routing', () => {
+  it.each(['claude', 'codex'] as const)('injects WeCom CLI environment and prompt into %s', async (agentKind) => {
+    const child = fakeChild();
+    spawnMock.spawnProcess.mockReturnValue(child);
+    const configDir = resolve('wecom-authorized');
+    const adapter = createRuntimeAgent(createDefaultProfileConfig({
+      agentKind, channelKind: 'wecom',
+      wecom: { botId: 'b', secret: 'do-not-inject', cliConfigDir: configDir },
+      ...(agentKind === 'codex' ? { codex: { binaryPath: 'codex' } } : {}),
+    }), { profileDir: resolve('test-profile'), profile: 'wx' });
+    const old = process.env.LARK_CHANNEL;
+    process.env.LARK_CHANNEL = '1';
+    try {
+      adapter.run({ runId: 'wecom', prompt: 'hello', cwd: '/tmp' });
+      const [,, options] = spawnMock.spawnProcess.mock.calls[0]!;
+      expect(options.env.WECOM_CLI_CONFIG_DIR).toBe(configDir);
+      expect(options.env.WECOM_CHANNEL_PROFILE).toBe('wx');
+      expect(options.env.LARK_CHANNEL).toBeUndefined();
+      expect(JSON.stringify(options.env)).not.toContain('do-not-inject');
+      const args = spawnMock.spawnProcess.mock.calls[0]![1] as string[];
+      const prompt = agentKind === 'claude'
+        ? readFileSync(args[args.indexOf('--append-system-prompt-file') + 1]!, 'utf8')
+        : await readAll(child.stdin);
+      expect(prompt).toContain('企业微信桥接运行约定');
+      expect(prompt).toContain('wecom-cli auth show --status');
+      expect(prompt).not.toContain('LARKSUITE_CLI_CONFIG_DIR');
+      child.emit('close', 0);
+    } finally {
+      if (old === undefined) delete process.env.LARK_CHANNEL;
+      else process.env.LARK_CHANNEL = old;
+    }
+  });
 });
 
 describe('ClaudeAdapter system prompt wiring', () => {
