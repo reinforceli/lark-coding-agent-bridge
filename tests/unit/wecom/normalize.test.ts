@@ -9,6 +9,19 @@ const msgFrame = (body: Record<string, unknown>, reqId = 'r1'): WecomFrame => ({
 });
 
 describe('wecom normalize', () => {
+  it('preserves the question and quoted Excel reference in a group reply', () => {
+    const ref = { url: 'https://example.com/monthly.xlsx', aeskey: 'test-key' };
+    const inbound = classifyInbound(msgFrame({
+      msgid: 'quoted-excel', chatid: 'wr1', chattype: 'group', from: { userid: 'u1' },
+      msgtype: 'text', text: { content: '@bot 这文件有什么内容？' },
+      quote: { msgtype: 'file', file: ref },
+    }));
+    if (inbound.kind !== 'message') throw new Error('expected message');
+    expect(inbound.message.text).toBe('这文件有什么内容？');
+    expect(inbound.message.mediaRefs).toEqual([{ type: 'file', ref }]);
+    expect(inbound.message.isEmpty).toBe(false);
+  });
+
   it('normalizes a DM text message', () => {
     const inbound = classifyInbound(
       msgFrame({ msgid: 'm1', from: { userid: 'u9' }, msgtype: 'text', text: { content: 'hello' } }),
@@ -112,7 +125,7 @@ describe('wecom normalize', () => {
     expect(inbound.message).toMatchObject({ msgId: '', reqId: '', fromUserId: '', chatType: 'dm', isEmpty: true });
   });
 
-  it('marks a bare @bot mention in a group as empty (no contentless run)', () => {
+  it('preserves an undelimited group mention because its name boundary is unknown', () => {
     const inbound = classifyInbound(
       msgFrame({
         msgid: 'm8',
@@ -124,9 +137,21 @@ describe('wecom normalize', () => {
       }),
     );
     if (inbound.kind !== 'message') throw new Error('expected message');
-    expect(inbound.message.text).toBe('');
-    expect(inbound.message.isEmpty).toBe(true);
+    expect(inbound.message.text).toBe('@小助手');
+    expect(inbound.message.isEmpty).toBe(false);
   });
+
+  it.each(['@lark-coding-agent-bridge这文件有什么内容？', '@bot\u200b这文件有什么内容？'])(
+    'does not discard a group question without a whitespace separator: %s', (content) => {
+      const inbound = classifyInbound(msgFrame({
+        msgid: 'undelimited', chatid: 'wr1', chattype: 'group',
+        from: { userid: 'u1' }, msgtype: 'text', text: { content },
+      }));
+      if (inbound.kind !== 'message') throw new Error('expected message');
+      expect(inbound.message.text).toBe(content);
+      expect(inbound.message.isEmpty).toBe(false);
+    },
+  );
 
   it('keeps a mention-looking filename out of the strip (only one leading token removed)', () => {
     const inbound = classifyInbound(

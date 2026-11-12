@@ -1,10 +1,11 @@
 import type { ActiveRuns } from '../bot/active-runs';
 import type { ProfileConfig } from '../config/profile-schema';
 import { log } from '../core/logger';
-import { resolveWorkingDirectory } from '../policy/workspace';
 import type { SessionStore } from '../session/store';
 import type { SessionCatalog } from '../session/catalog';
 import type { WorkspaceStore } from '../workspace/store';
+import type { WecomManagement } from './management';
+import { handleManagementCommand } from './management-commands';
 
 /**
  * Dependencies for the WeCom command layer. Deliberately minimal and platform-
@@ -21,6 +22,16 @@ export interface WecomCommandDeps {
   workspaces: WorkspaceStore;
   activeRuns: ActiveRuns;
   profile: ProfileConfig;
+  management?: WecomManagement;
+  senderId?: string;
+  chatId?: string;
+  chatType?: 'dm' | 'group';
+  connected?: boolean;
+  queued?: number;
+  /** Reset the scope after input validation, draining old runs before mutation. */
+  resetScope?: () => Promise<void>;
+  /** Schedule lifecycle work only after the command response has been delivered. */
+  afterReply?: (action: 'exit' | 'reconnect') => void;
 }
 
 /** Command help text (also the `/help` reply). */
@@ -31,6 +42,15 @@ const HELP = [
   '/stop — 中断当前正在运行的任务',
   '/status — 查看当前会话状态（agent / 工作目录）',
   '/cd <绝对路径> — 切换本会话的工作目录（仅管理员）',
+  '/ws list|save <名称>|use <名称>|remove <名称> — 工作区别名（管理员）',
+  '/resume [1-20] / /resume use <令牌> — 私聊恢复兼容会话',
+  '/timeout [1-120|off|default] — 当前会话空闲超时（分钟）',
+  '/config [set <配置项> <值>|reset <配置项>] — 配置（管理员）',
+  '/invite user|admin <userid或@姓名> / /remove user|admin <userid或@姓名> — 访问管理（管理员）',
+  '/invite group / /remove group — 当前群授权（管理员）',
+  '/invite all group — 放行已知群，不代表全部已加入群（管理员）',
+  '/ps / /exit <id|#1> — 仅管理当前 profile（管理员）',
+  '/reconnect / /doctor [描述] — 重连 / 诊断（管理员）',
 ].join('\n');
 
 /**
@@ -44,6 +64,11 @@ export async function handleWecomCommand(text: string, deps: WecomCommandDeps): 
 
   const [name, ...rest] = trimmed.slice(1).split(/\s+/);
   const arg = rest.join(' ').trim();
+  if (['config', 'invite', 'remove', 'ws', 'cd', 'ps', 'exit', 'reconnect', 'doctor'].includes(name ?? '') && !deps.isAdmin) {
+    return `只有管理员可以执行 /${name}。`;
+  }
+  const managed = await handleManagementCommand(name ?? '', arg, deps);
+  if (managed !== undefined) return managed;
 
   switch (name) {
     case 'help':
@@ -53,7 +78,9 @@ export async function handleWecomCommand(text: string, deps: WecomCommandDeps): 
     case 'new':
     case 'clear':
     case 'reset': {
+      await deps.resetScope?.();
       deps.sessions.clear(deps.scopeId);
+      deps.sessions.clearIdleTimeoutOverride(deps.scopeId);
       for (const entry of deps.sessionCatalog?.entries() ?? []) {
         if (entry.scopeId === deps.scopeId) deps.sessionCatalog?.archiveActive(entry);
       }
@@ -73,22 +100,6 @@ export async function handleWecomCommand(text: string, deps: WecomCommandDeps): 
         log.fail('wecom', err, { step: 'stop' });
         return '停止任务失败，无法确认进程已退出，请检查宿主机日志。';
       }
-    }
-    case 'status': {
-      const cwd = deps.workspaces.cwdFor(deps.scopeId) ?? deps.profile.workspaces.default ?? '(默认)';
-      return [
-        `agent: ${deps.profile.agentKind}`,
-        `工作目录: ${cwd}`,
-        `会话: ${deps.scopeId}`,
-      ].join('\n');
-    }
-    case 'cd': {
-      if (!deps.isAdmin) return '只有管理员可以切换工作目录（/cd）。';
-      if (!arg) return '用法：/cd <绝对路径>';
-      const resolved = await resolveWorkingDirectory(arg);
-      if (!resolved.ok) return `无法切换到该目录：${resolved.userVisible}`;
-      deps.workspaces.setCwd(deps.scopeId, resolved.cwdRealpath);
-      return `已切换工作目录：${resolved.cwdRealpath}`;
     }
     default:
       return `未知命令：/${name}\n\n${HELP}`;

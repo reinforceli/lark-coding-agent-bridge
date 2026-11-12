@@ -14,11 +14,15 @@ import { WecomSender } from './outbound';
 import { WECOM_DEFAULT_WS_URL, type WecomFrame } from './protocol';
 import { WecomTransport } from './transport';
 import { log } from '../core/logger';
+import { createWecomManagement, type WecomManagement } from './management';
+import { setTimeout as delay } from 'node:timers/promises';
 
 /** A running WeCom bridge, shaped to match what the supervisor needs from a bridge. */
 export interface WecomHandle {
   /** Tear down: stop the transport, fail pending requests, stop reconnecting. */
   disconnect(): Promise<void>;
+  /** Notify target after the new transport has subscribed. */
+  notify?(target: string, text: string): Promise<void>;
 }
 
 /** Injectable transport factory (tests supply a fake-socket transport). */
@@ -36,7 +40,10 @@ export interface StartWecomBridgeDeps {
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
-  appPaths: Pick<AppPaths, 'mediaDir'>;
+  appPaths: Pick<AppPaths, 'mediaDir'> & Partial<Pick<AppPaths, 'profile' | 'profileDir' | 'configFile'>>;
+  instanceId?: string;
+  configPath?: string;
+  lifecycle?: WecomManagement['lifecycle'];
   /** Defaults to the agent-kind capability derived from `profileConfig`. */
   capability?: AgentCapability;
   /** Override the transport (tests). */
@@ -73,6 +80,9 @@ export async function startWecomBridge(deps: StartWecomBridgeDeps): Promise<Weco
   const executor = new RunExecutor({ agent, pool, activeRuns });
 
   const streaming = deps.streaming ?? getMessageReplyMode({ accounts: profileConfig.accounts, preferences: profileConfig.preferences }) !== 'text';
+  const management = appPaths.profile && appPaths.profileDir && appPaths.configFile
+    ? await createWecomManagement({ profileName: appPaths.profile, profileDir: appPaths.profileDir, configPath: deps.configPath ?? appPaths.configFile,
+      profile: profileConfig, agent, instanceId: deps.instanceId, lifecycle: deps.lifecycle }) : undefined;
 
   let bridge: WecomBridge;
   const pending = new Set<Promise<void>>();
@@ -107,22 +117,38 @@ export async function startWecomBridge(deps: StartWecomBridgeDeps): Promise<Weco
     access: wecomAccessFor(profileConfig),
     mediaDir: appPaths.mediaDir,
     streaming,
+    management,
+    dynamicPreferences: deps.streaming === undefined,
   });
 
   bridge.start();
   let disconnecting: Promise<void> | undefined;
   return {
+    async notify(target, text) {
+      const deadline = Date.now() + 15000;
+      while (!transport.isReady() && Date.now() < deadline) await delay(100);
+      if (!transport.isReady()) throw new Error('企业微信重连订阅超时');
+      await new WecomSender(transport).send(target, text);
+    },
     disconnect: () => {
       disconnecting ??= (async () => {
-        activeRuns.pauseNewRuns('wecom stopping');
-        bridge.stop();
-        const runs = activeRuns.snapshot();
-        await activeRuns.stopAll();
-        const exited = await Promise.all(runs.map(({ run }) => run.waitForExit(30_000)));
-        if (exited.some((ok) => !ok)) throw new Error('WeCom agent did not exit during shutdown');
-        await Promise.all([...pending]);
-        await Promise.all([sessions.flush(), workspaces.flush(), deps.sessionCatalog?.flush()]);
-      })();
+        const resume = activeRuns.pauseNewRuns('wecom stopping');
+        try {
+          const runs = activeRuns.snapshot();
+          await activeRuns.stopAll();
+          const exited = await Promise.all(runs.map(({ run }) => run.waitForExit(30_000)));
+          if (exited.some((ok) => !ok)) throw new Error('WeCom agent did not exit during shutdown');
+          await Promise.all([...pending]);
+          await Promise.all([sessions.flush(), workspaces.flush(), deps.sessionCatalog?.flush()]);
+          bridge.stop();
+        } catch (error) {
+          resume();
+          throw error;
+        }
+      })().catch((error: unknown) => {
+        disconnecting = undefined;
+        throw error;
+      });
       return disconnecting;
     },
   };

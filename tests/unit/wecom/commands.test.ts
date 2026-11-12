@@ -6,11 +6,12 @@ function deps(over: Partial<WecomCommandDeps> = {}): WecomCommandDeps {
   return {
     scopeId: 'wecom:dm:u1',
     isAdmin: false,
-    sessions: { clear: vi.fn() } as unknown as WecomCommandDeps['sessions'],
+    sessions: { clear: vi.fn(), clearIdleTimeoutOverride: vi.fn(), getIdleTimeoutMinutes: vi.fn() } as unknown as WecomCommandDeps['sessions'],
     workspaces: { cwdFor: vi.fn(() => '/work'), setCwd: vi.fn() } as unknown as WecomCommandDeps['workspaces'],
     activeRuns: { get: vi.fn(() => undefined) } as unknown as WecomCommandDeps['activeRuns'],
     profile: {
       agentKind: 'claude',
+      preferences: {},
       workspaces: { default: '/default' },
     } as unknown as WecomCommandDeps['profile'],
     ...over,

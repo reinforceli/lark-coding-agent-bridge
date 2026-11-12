@@ -81,6 +81,45 @@ function blockingAgent(lateSession = false): { agent: FakeAgentAdapter; stop: Re
 }
 
 describe('WeCom review regressions', () => {
+  it('explains missing group file data instead of running on a quoted text-only callback', async () => {
+    const h = await harness();
+    h.receive({ cmd: 'aibot_msg_callback', headers: { req_id: 'group-file-missing' }, body: {
+      msgid: 'group-file-missing', chatid: 'group1', chattype: 'group', from: { userid: 'u1' },
+      msgtype: 'text', text: { content: '@bot 这文件有什么内容？' },
+      quote: { msgtype: 'text', text: { content: '带宽出租-月度销量.xlsx' } },
+    } });
+    await vi.waitFor(() => expect(JSON.stringify(h.sent)).toContain('没有把群聊中的文件内容传给机器人'));
+    expect(h.agent.runOptions).toHaveLength(0);
+  });
+
+  it('passes a group file question with an online source link to the agent', async () => {
+    const h = await harness();
+    h.receive({ cmd: 'aibot_msg_callback', headers: { req_id: 'group-online-file' }, body: {
+      msgid: 'group-online-file', chatid: 'group1', chattype: 'group', from: { userid: 'u1' },
+      msgtype: 'text', text: { content: '@bot 这文件有什么内容？ https://doc.weixin.qq.com/sheet/example' },
+    } });
+    await vi.waitFor(() => expect(h.agent.runOptions).toHaveLength(1), { timeout: 2000 });
+    expect(h.agent.runOptions[0]!.prompt).toContain('https://doc.weixin.qq.com/sheet/example');
+    expect(JSON.stringify(h.sent)).not.toContain('没有把群聊中的文件内容传给机器人');
+  });
+
+  it('downloads a quoted group file and passes its bytes with the current question to the agent', async () => {
+    const h = await harness();
+    const bytes = Buffer.from('quoted workbook');
+    h.receive({ cmd: 'aibot_msg_callback', headers: { req_id: 'group-quote' }, body: {
+      msgid: 'group-quote', chatid: 'group1', chattype: 'group', from: { userid: 'u1' },
+      msgtype: 'text', text: { content: '@bot 这文件有什么内容？' },
+      quote: { msgtype: 'file', file: { base64: bytes.toString('base64'), filename: 'monthly.xlsx' } },
+    } });
+    await vi.waitFor(() => expect(h.agent.runOptions).toHaveLength(1), { timeout: 2000 });
+    const prompt = h.agent.runOptions[0]!.prompt;
+    const input = JSON.parse(prompt.match(/<user_input>\n(.*?)\n<\/user_input>/s)![1]!);
+    expect(prompt).toContain('这文件有什么内容？');
+    expect(input.attachments).toHaveLength(1);
+    expect(input.attachments[0]).toMatchObject({ originalName: 'monthly.xlsx', decision: 'accepted' });
+    expect(await readFile(input.attachments[0].path)).toEqual(bytes);
+  });
+
   it('cancels preparation on stop and releases the slot for the next message', async () => {
     const agent = new FakeAgentAdapter({ id: 'claude' });
     let release!: () => void;
@@ -317,6 +356,19 @@ describe('WeCom review regressions', () => {
     expect(flush).toHaveBeenCalled();
     h.receive(message('another', 'after-stop'));
     expect(fake.agent.run).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the WeCom connection usable when stopping an agent fails, then permits retry', async () => {
+    const fake = blockingAgent();
+    fake.stop.mockRejectedValueOnce(new Error('stop failed'));
+    const h = await harness(fake.agent);
+    h.receive(message('run', 'live-failure'));
+    await vi.waitFor(() => expect(fake.agent.run).toHaveBeenCalledOnce());
+    await expect(h.handle.disconnect()).rejects.toThrow();
+    h.receive(message('/status', 'still-connected'));
+    await vi.waitFor(() => expect(JSON.stringify(h.sent)).toContain('profile:'));
+    await h.handle.disconnect();
+    expect(fake.stop).toHaveBeenCalledTimes(2);
   });
 
   it('does not launch an agent whose preparation finishes after disconnect', async () => {

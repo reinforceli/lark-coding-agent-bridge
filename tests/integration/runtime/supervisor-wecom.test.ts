@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import { createRootConfig, loadRootConfig, saveRootConfig } from '../../../src/config/profile-store';
 import { Supervisor } from '../../../src/runtime/supervisor';
+import type { StartWecomBridgeDeps } from '../../../src/wecom/runtime.js';
 
 const roots: string[] = [];
 const wecomStarted: string[] = [];
@@ -14,6 +15,7 @@ const feishuStarted: string[] = [];
 let root: string;
 let sup: Supervisor;
 let disconnectError: Error | undefined;
+let lifecycle: StartWecomBridgeDeps['lifecycle'];
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const stubStartChannel: any = async (deps: any) => {
@@ -23,6 +25,7 @@ const stubStartChannel: any = async (deps: any) => {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const stubStartWecom: any = async (deps: any) => {
+  lifecycle = deps.lifecycle;
   wecomStarted.push(deps.profileConfig.wecom.botId);
   return {
     disconnect: async () => {
@@ -127,5 +130,11 @@ describe('Supervisor (wecom branch)', () => {
     expect(sup.list().map((s) => s.profile).sort()).toEqual(['fs', 'wx']);
     expect(wecomStarted).toContain('bot_x');
     expect(feishuStarted).toContain('fs');
+    await lifecycle!('reconnect', 'owner1');
+    expect(sup.isOnline('fs')).toBe(true);
+    expect(sup.isOnline('wx')).toBe(true);
+    await lifecycle!('exit', 'owner1');
+    expect(sup.isOnline('wx')).toBe(false);
+    expect(sup.isOnline('fs')).toBe(true);
   });
 });

@@ -159,6 +159,8 @@ export function extractInboundMedia(body: WecomInboundBody): WecomInboundMedia[]
   const out: WecomInboundMedia[] = [];
   if (body.image) out.push({ type: 'image', ref: body.image });
   if (body.file) out.push({ type: 'file', ref: body.file });
+  if (body.quote?.image) out.push({ type: 'image', ref: body.quote.image });
+  if (body.quote?.file) out.push({ type: 'file', ref: body.quote.file });
   for (const attachment of body.appmsg?.attachment ?? []) {
     if (attachment.file) out.push({ type: 'file', ref: attachment.file });
   }

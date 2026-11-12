@@ -8,6 +8,7 @@ import { renderText } from '../card/text-renderer';
 import { log } from '../core/logger';
 import type { AccessDecision } from '../policy/access';
 import type { AgentAttachment, ScopeContext } from '../policy/run-policy';
+import { evaluateRunPolicy } from '../policy/run-policy';
 import type { RunExecutor } from '../runtime/run-executor';
 import type { ActiveRuns } from '../bot/active-runs';
 import type { SessionCatalog } from '../session/catalog';
@@ -24,6 +25,9 @@ import type { WecomTransport } from './transport';
 import { handleWecomCommand, type WecomCommandDeps } from './commands';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import { createOutputDir, deliverArtifacts } from './artifacts';
+import type { WecomManagement } from './management';
+import { getMessageReplyMode } from '../config/schema';
+import { watchWecomRun, renderWecomOutput } from './run-output';
 
 /** Simple WeCom-layer access allowlist. Empty list = nobody (private by default). */
 export interface WecomAccess {
@@ -46,6 +50,8 @@ export interface WecomBridgeDeps {
   workspaces: WorkspaceStore;
   sessionCatalog?: SessionCatalog;
   access?: WecomAccess;
+  management?: WecomManagement;
+  dynamicPreferences?: boolean;
   /** Emit native-stream frames during a run instead of one final markdown blob. */
   streaming?: boolean;
   /** Directory for downloaded inbound media (attachments handed to the agent). */
@@ -79,6 +85,7 @@ export class WecomBridge {
   private readonly generations = new Map<string, number>();
   private readonly recentAttachments = new Map<string, Map<string, AgentAttachment[]>>();
   private readonly pendingText = new Map<string, { message: WecomMessage; generation: number; expiresAt: number }>();
+  private lifecyclePending = false;
 
   constructor(deps: WecomBridgeDeps) {
     this.deps = deps;
@@ -115,7 +122,9 @@ export class WecomBridge {
     }
     if (inbound.kind !== 'message') return;
     const message = inbound.message;
+    const rawText = (frame.body?.text as { content?: unknown } | undefined)?.content;
     log.info('wecom', 'message received', { msgType: message.msgType, msgId: message.msgId,
+      rawTextLength: typeof rawText === 'string' ? rawText.length : 0,
       textLength: message.text.length, mediaCount: message.mediaRefs.length,
       bodyKeys: Object.keys(frame.body ?? {}) });
     if (message.isEmpty || this.isSeen(message.msgId)) return;
@@ -123,6 +132,33 @@ export class WecomBridge {
   }
 
   // --- internals -----------------------------------------------------------
+
+  /** Resolve live access settings after a successful profile update. */
+  private currentAccess(): WecomAccess | undefined {
+    if (!this.deps.management) return this.deps.access;
+    return { ...this.deps.profileConfig.access, ownerUserId: this.deps.profileConfig.wecom?.ownerUserId };
+  }
+
+  /** Cancel and drain scopeId before commands replace its workspace or session. */
+  private async resetScope(scopeId: string): Promise<void> {
+    if (this.resetting.has(scopeId)) throw new Error('当前会话正在重置');
+    this.resetting.add(scopeId);
+    this.generations.set(scopeId, (this.generations.get(scopeId) ?? 0) + 1);
+    this.recentAttachments.delete(scopeId);
+    const resume = this.deps.activeRuns.pauseNewRuns('wecom session reset');
+    try {
+      const handle = this.deps.activeRuns.get(scopeId);
+      if (handle) {
+        handle.interrupted = true;
+        await handle.run.stop();
+        if (!await handle.run.waitForExit(30000)) throw new Error('WeCom agent did not exit during reset');
+      }
+      await Promise.allSettled([...(this.runTasks.get(scopeId) ?? [])]);
+    } finally {
+      this.resetting.delete(scopeId);
+      resume();
+    }
+  }
 
   /** Handle an `aibot_event_callback`: a kick suppresses auto-reconnect. */
   private handleEvent(body: Record<string, unknown>): void {
@@ -156,7 +192,7 @@ export class WecomBridge {
 
   /** Is this sender an owner or admin (allowed to run admin commands). */
   private isAdminUser(message: WecomMessage): boolean {
-    const access = this.deps.access;
+    const access = this.currentAccess();
     if (!access) return false;
     if (access.ownerUserId && access.ownerUserId === message.fromUserId) return true;
     return access.admins.includes(message.fromUserId);
@@ -164,7 +200,7 @@ export class WecomBridge {
 
   /** Private-by-default allowlist gate with owner/admin bypass. */
   private decideAccess(message: WecomMessage): AccessDecision {
-    const access = this.deps.access;
+    const access = this.currentAccess();
     if (!access) return this.deny(message);
     if (access.ownerUserId && access.ownerUserId === message.fromUserId) return { ok: true, reason: 'owner' };
     if (access.admins.includes(message.fromUserId)) return { ok: true, reason: 'allowed-admin' };
@@ -188,6 +224,22 @@ export class WecomBridge {
   /** Run one message through commands or the shared pipeline and reply. */
   private async handleMessage(message: WecomMessage): Promise<void> {
     const receivedAt = performance.now();
+    if (/^\/claim-owner(?:\s|$)/.test(message.text.trim())) {
+      if (message.chatType !== 'dm') {
+        await this.deps.sender.reply(message.reqId, '创建者绑定仅限私聊，请勿在群里发送绑定码。');
+        return;
+      }
+      const bound = await this.deps.management?.claimOwner(message.text.trim().slice('/claim-owner'.length).trim(), message.fromUserId);
+      await this.deps.sender.reply(message.reqId, bound ? '创建者身份已绑定，你现在默认拥有管理员权限，可使用 /config 和 /invite。' : '绑定码无效、已过期或所有者已绑定。请在宿主机生成新的绑定码。');
+      return;
+    }
+    if (this.lifecyclePending) {
+      await this.deps.sender.reply(message.reqId, '当前实例正在关闭或重连，请稍后重试。');
+      return;
+    }
+    if (message.chatType === 'group' && message.chatId) {
+      await this.deps.management?.rememberGroup(message.chatId).catch((error) => log.fail('wecom', error, { step: 'remember-group' }));
+    }
     const access = this.decideAccess(message);
     const scopeId = this.scopeId(message);
     const generation = this.generations.get(scopeId) ?? 0;
@@ -208,6 +260,7 @@ export class WecomBridge {
       return;
     }
 
+    let afterReply: 'exit' | 'reconnect' | undefined;
     const commandDeps: WecomCommandDeps = {
       scopeId,
       isAdmin: this.isAdminUser(message),
@@ -216,39 +269,42 @@ export class WecomBridge {
       workspaces: this.deps.workspaces,
       activeRuns: this.deps.activeRuns,
       profile: this.deps.profileConfig,
+      management: this.deps.management,
+      senderId: message.fromUserId, chatId: message.chatId, chatType: message.chatType,
+      connected: this.deps.transport.isReady?.() ?? this.running,
+      queued: this.runTasks.get(scopeId)?.size ?? 0,
+      resetScope: () => this.resetScope(scopeId),
+      afterReply: (action) => { afterReply = action; },
     };
     if (this.resetting.has(scopeId)) {
       await this.deps.sender.reply(message.reqId, '当前会话正在重置，请稍后重试。');
       return;
     }
-    const resetting = /^\/(new|clear|reset)(?:\s|$)/.test(message.text.trim());
-    if (resetting || /^\/(stop|中断)(?:\s|$)/.test(message.text.trim())) {
+    if (/^\/(stop|中断)(?:\s|$)/.test(message.text.trim())) {
       this.generations.set(scopeId, (this.generations.get(scopeId) ?? 0) + 1);
-      if (resetting) this.recentAttachments.delete(scopeId);
     }
     let commandReply: string | undefined;
-    if (resetting) {
-      this.resetting.add(scopeId);
-      const resume = this.deps.activeRuns.pauseNewRuns('wecom session reset');
-      try {
-        const handle = this.deps.activeRuns.get(scopeId);
-        if (handle) {
-          handle.interrupted = true;
-          await handle.run.stop();
-          if (!await handle.run.waitForExit(30_000)) throw new Error('WeCom agent did not exit during reset');
-        }
-        await Promise.allSettled([...(this.runTasks.get(scopeId) ?? [])]);
-        commandReply = await handleWecomCommand(message.text, commandDeps);
-        await Promise.all([this.deps.sessions.flush(), this.deps.sessionCatalog?.flush()]);
-      } finally {
-        this.resetting.delete(scopeId);
-        resume();
-      }
-    } else {
+    try {
       commandReply = await handleWecomCommand(message.text, commandDeps);
+    } catch (error) {
+      log.fail('wecom', error, { step: 'command' });
+      commandReply = error instanceof Error && error.message.startsWith('配置值无效：') ? error.message : '命令执行失败，未确认修改成功，请检查宿主机日志。';
     }
     if (commandReply !== undefined) {
       await this.deps.sender.reply(message.reqId, commandReply);
+      await Promise.all([this.deps.sessions.flush(), this.deps.sessionCatalog?.flush(), this.deps.workspaces.flush()]);
+      if (afterReply && this.deps.management?.lifecycle && !this.lifecyclePending) {
+        this.lifecyclePending = true;
+        const action = afterReply;
+        const target = message.chatId ?? message.fromUserId;
+        setTimeout(() => {
+          void this.deps.management!.lifecycle!(action, target).catch(async (error) => {
+            log.fail('wecom', error, { step: action });
+            this.lifecyclePending = false;
+            await this.deps.sender.send(target, '关闭或重连失败，请检查宿主机日志；未确认停止成功。').catch(() => {});
+          });
+        }, 0);
+      }
       return;
     }
 
@@ -256,7 +312,7 @@ export class WecomBridge {
     const tasks = this.runTasks.get(scopeId) ?? new Set<Promise<void>>();
     this.runTasks.set(scopeId, tasks);
     const cancelled = () => this.stopped || this.resetting.has(scopeId)
-      || (this.generations.get(scopeId) ?? 0) !== generation;
+      || (this.generations.get(scopeId) ?? 0) !== generation || !this.decideAccess(message).ok;
     const previous = this.queueTails.get(scopeId) ?? Promise.resolve();
     const batch = { message, generation, expiresAt: receivedAt + 500 };
     const waitForMedia = message.mediaRefs.length === 0;
@@ -267,7 +323,8 @@ export class WecomBridge {
     }, Math.max(0, batch.expiresAt - performance.now()))) : Promise.resolve();
     const task = previous.catch(() => {}).then(async () => {
       await ready;
-      if (!cancelled()) await this.runMessage(message, scopeId, access, cancelled);
+      const latestAccess = this.decideAccess(message);
+      if (!cancelled() && latestAccess.ok) await this.runMessage(message, scopeId, latestAccess, cancelled);
     });
     this.queueTails.set(scopeId, task);
     tasks.add(task);
@@ -292,6 +349,13 @@ export class WecomBridge {
     }
     if (cancelled()) return;
     const attachmentErrors = attachments.filter((attachment) => attachment.decision !== 'accepted');
+    if (message.chatType === 'group' && attachments.length === 0
+      && !/https?:\/\/\S+/i.test(message.text)
+      && /(?:这|该)(?:个|份|张)?(?:文件|附件|表格)|刚上传的(?:文件|附件)/i.test(message.text)) {
+      await this.deps.sender.reply(message.reqId,
+        '收到你的提问，但企业微信没有把群聊中的文件内容传给机器人，当前无法读取这份文件。请在机器人私聊中上传原文件，或提供机器人有权限访问的在线表格、微盘链接。');
+      return;
+    }
     if (message.mediaRefs.length && attachmentErrors.length) {
       await this.deps.sender.reply(message.reqId, '附件下载失败，无法读取你上传的文件。请重新发送附件；不会改用其他在线表格。');
       return;
@@ -323,6 +387,7 @@ export class WecomBridge {
     const prompt = `<bridge_context>\n${context}\n</bridge_context>\n<user_input>\n${userInput}\n</user_input>`;
     log.info('wecom', 'message prepared', { msgId: message.msgId, attachmentCount: attachments.length });
 
+    const runProfile = structuredClone(this.deps.profileConfig);
     const result = await startRunFlow({
       cancelled,
       scopeId,
@@ -331,7 +396,7 @@ export class WecomBridge {
       attachments,
       access,
       capability: this.deps.capability,
-      profileConfig: this.deps.profileConfig,
+      profileConfig: runProfile,
       sessions: this.deps.sessions,
       ...(this.deps.sessionCatalog ? { sessionCatalog: this.deps.sessionCatalog } : {}),
       workspaces: this.deps.workspaces,
@@ -349,9 +414,18 @@ export class WecomBridge {
       return;
     }
 
+    const preferences = { ...runProfile.preferences };
+    // History compatibility excludes this turn's attachment shape, but keeps cwd and permission policy.
+    const historyPolicy = evaluateRunPolicy({ scope, prompt: '', attachments: [], requestedCwd: result.policy.cwdRealpath,
+      cwdRealpath: result.policy.cwdRealpath, access, capability: this.deps.capability, profileConfig: runProfile, now: this.now(),
+      codexHome: runProfile.codex?.codexHome, inheritCodexHome: runProfile.codex?.inheritCodexHome });
+    const historyFingerprint = historyPolicy.ok ? historyPolicy.policyFingerprint : result.policy.policyFingerprint;
+    const idleMinutes = this.deps.sessions.getIdleTimeoutMinutes(scopeId) ?? preferences.runIdleTimeoutMinutes ?? 0;
+    const streaming = this.deps.dynamicPreferences
+      ? getMessageReplyMode({ accounts: this.deps.profileConfig.accounts, preferences }) !== 'text' : Boolean(this.deps.streaming);
     let state: RunState;
     try {
-      state = await this.streamOrFinalReply(message, result.execution.subscribe(), scopeId, result.policy);
+      state = await this.streamOrFinalReply(message, watchWecomRun(result.execution, idleMinutes), scopeId, result.policy, preferences, idleMinutes, streaming, historyFingerprint);
     } catch (err) {
       // The first ACK may fail before the lazy event consumer starts its cleanup loop.
       await result.execution.stop();
@@ -414,10 +488,15 @@ export class WecomBridge {
     events: AsyncIterable<AgentEvent>,
     scopeId: string,
     policy: import('../policy/run-policy').RunPolicyAllow,
+    preferences: ProfileConfig['preferences'],
+    idleMinutes: number,
+    streaming: boolean,
+    historyFingerprint: string,
   ): Promise<RunState> {
-    if (!this.deps.streaming) {
-      const state = await this.consumeFinal(events, scopeId, policy);
-      const text = state.finalText?.trim() || renderText(state);
+    if (!streaming) {
+      const state = await this.consumeFinal(events, scopeId, policy, historyFingerprint);
+      if (state.terminal === 'idle_timeout') state.idleTimeoutMinutes = idleMinutes;
+      const text = renderWecomOutput(state, preferences);
       if (text) await this.deps.sender.reply(message.reqId, text);
       return state;
     }
@@ -440,10 +519,15 @@ export class WecomBridge {
         policy,
         event,
       });
+      if (event.type === 'system' || event.type === 'done') {
+        const entry = this.deps.sessionCatalog?.activeFor({ scopeId, agentId: this.deps.capability.agentId, cwdRealpath: policy.cwdRealpath, policyFingerprint: policy.policyFingerprint });
+        if (entry) await this.deps.management?.rememberSession({ ...entry, policyFingerprint: historyFingerprint });
+      }
       state = reduce(state, event);
+      if (state.terminal === 'idle_timeout') state.idleTimeoutMinutes = idleMinutes;
       // Emit an intermediate frame whenever the visible text grows.
-      if (!expired && (event.type === 'text' || event.type === 'final_text')) {
-        const content = truncateStreamContent(renderText(state));
+      if (!expired && (event.type === 'text' || event.type === 'final_text' || event.type === 'tool_use' || event.type === 'tool_result' || event.type === 'thinking')) {
+        const content = truncateStreamContent(renderWecomOutput(state, preferences));
         if (content !== lastSentContent) {
           lastSentContent = content;
           const ack = await this.deps.sender.replyStream(message.reqId, streamId, content, false);
@@ -455,21 +539,21 @@ export class WecomBridge {
     }
 
     state = finalizeIfRunning(state);
-    const content = truncateStreamContent(state.finalText?.trim() || renderText(state));
+    const content = truncateStreamContent(renderWecomOutput(state, preferences));
     if (!content) return state;
     const tooOld = expired || (this.now() - startedAt) / 1000 > 330;
     const finishAck = tooOld
       ? { errcode: 846608 }
       : await this.deps.sender.replyStream(message.reqId, streamId, content, true);
     if (classifyStreamAck(finishAck.errcode) === 'expired') {
-      await this.finalizeViaSend(message, state);
+      await this.finalizeViaSend(message, state, preferences);
     }
     return state;
   }
 
   /** Send final text after expiry: DMs use the sender userid; groups use their chatid. */
-  private async finalizeViaSend(message: WecomMessage, state: RunState): Promise<void> {
-    const text = state.finalText?.trim() || renderText(state);
+  private async finalizeViaSend(message: WecomMessage, state: RunState, preferences: ProfileConfig['preferences']): Promise<void> {
+    const text = renderWecomOutput(state, preferences);
     if (!text) return;
     const target = message.chatType === 'dm' ? message.fromUserId : message.chatId;
     if (target) {
@@ -485,6 +569,7 @@ export class WecomBridge {
     events: AsyncIterable<AgentEvent>,
     scopeId: string,
     policy: import('../policy/run-policy').RunPolicyAllow,
+    historyFingerprint: string,
   ): Promise<RunState> {
     let state: RunState = initialState;
     for await (const event of events) {
@@ -496,6 +581,10 @@ export class WecomBridge {
         policy,
         event,
       });
+      if (event.type === 'system' || event.type === 'done') {
+        const entry = this.deps.sessionCatalog?.activeFor({ scopeId, agentId: this.deps.capability.agentId, cwdRealpath: policy.cwdRealpath, policyFingerprint: policy.policyFingerprint });
+        if (entry) await this.deps.management?.rememberSession({ ...entry, policyFingerprint: historyFingerprint });
+      }
       state = reduce(state, event);
     }
     return finalizeIfRunning(state);

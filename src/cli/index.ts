@@ -11,6 +11,7 @@ import {
 } from './commands/secrets';
 import {
   runProfileCreate,
+  runProfileOwnerCode,
   runProfileExport,
   runProfileList,
   runProfileRemove,
@@ -130,6 +131,11 @@ profile
   .action(async (name: string) => {
     await runProfileUse(name);
   });
+
+profile
+  .command('owner-code <name>')
+  .description('Issue a private creator binding code for an ownerless WeCom profile')
+  .action(async (name: string) => { await runProfileOwnerCode(name); });
 
 profile
   .command('remove <name>')

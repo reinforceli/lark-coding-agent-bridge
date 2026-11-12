@@ -106,7 +106,7 @@ export async function runWecomRegistrationWizard(
     secret = String(v).trim();
   }
   if (!ownerUserId && isInteractive()) {
-    const v = await p.text({ message: '（可选）输入管理员/拥有者的 wecom userid：', placeholder: '留空跳过' });
+    const v = await p.text({ message: '创建者的 wecom userid（留空则创建后用一次性绑定码自动识别）：', placeholder: '推荐留空，用创建者账号私聊绑定' });
     if (p.isCancel(v)) { p.cancel('已取消。'); throw new UserCancelledError('已取消启动。'); }
     ownerUserId = String(v).trim();
   }

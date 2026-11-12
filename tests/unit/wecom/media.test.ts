@@ -62,6 +62,11 @@ function stubFetch(respond: () => IncomingMessage = () => {
 afterEach(() => vi.resetAllMocks());
 
 describe('wecom media', () => {
+  it.each(['file', 'image'] as const)('extracts a quoted %s with its download credentials intact', (type) => {
+    const ref = { url: 'https://example.com/attachment', aeskey: 'test-key', filename: '月度销量.xlsx' };
+    expect(extractInboundMedia({ quote: { msgtype: type, [type]: ref } })).toEqual([{ type, ref }]);
+  });
+
   it('decryptMedia round-trips an AES-256-CBC blob keyed by base64 aeskey', () => {
     const key = randomBytes(32);
     const aeskey = key.toString('base64');

@@ -64,7 +64,7 @@ function extractText(body: WecomInboundBody): string {
 
 /**
  * Render a quoted (reply-reference) message as a prefix line so the agent sees
- * what the user is replying to. WeCom gives only the quote's text content.
+ * what the user is replying to. Quoted media is extracted separately.
  */
 function quotePrefix(body: WecomInboundBody): string {
   const q = body.quote;
@@ -80,9 +80,9 @@ function quotePrefix(body: WecomInboundBody): string {
  * agent sees matches a DM.
  */
 function stripLeadingMention(text: string): string {
-  // Matches a leading `@` up to the first whitespace; the mention name may
-  // contain non-space characters in WeCom.
-  return text.replace(/^@\S+\s*/, '').trim();
+  // Without a separator the name boundary is unknown. Preserve the text rather
+  // than swallowing a question attached directly to the mention.
+  return text.replace(/^@\S+\s+/, '').trim();
 }
 
 /**

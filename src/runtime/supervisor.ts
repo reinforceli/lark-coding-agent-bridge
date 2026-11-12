@@ -87,6 +87,7 @@ class ManagedProfile {
     private startChannelFn: StartChannelFn,
     private startWecomBridgeFn: StartWecomBridgeFn,
     private onExitCommand: (profile: string) => void,
+    private onWecomLifecycle: (action: 'exit' | 'reconnect', target: string) => Promise<void>,
   ) {}
 
   /** True when this profile bridges WeCom rather than Feishu. */
@@ -139,6 +140,9 @@ class ManagedProfile {
           sessionCatalog: this.sessionCatalog,
           workspaces: this.workspaces,
           appPaths: this.appPaths,
+          instanceId: this.entry.id,
+          configPath: this.configPath,
+          lifecycle: this.onWecomLifecycle,
         });
       } else {
         this.bridge = await this.startChannelFn({
@@ -406,6 +410,13 @@ export class Supervisor {
       this.startChannelFn,
       this.startWecomBridgeFn,
       (p) => void this.stopProfile(p).catch(() => undefined),
+      async (action, target) => {
+        if (action === 'exit') await this.stopProfile(appPaths.profile);
+        else {
+          await this.restartProfile(appPaths.profile);
+          await this.managed.get(appPaths.profile)?.wecomHandle?.notify?.(target, '已重新连接企业微信。');
+        }
+      },
     );
     await managed.bringUp(new Date().toISOString());
     this.managed.set(appPaths.profile, managed);

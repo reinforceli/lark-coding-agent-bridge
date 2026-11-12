@@ -31,6 +31,7 @@ import { listAllProfiles } from '../../runtime/profile-discovery';
 import { resolveProfileRuntime } from '../../runtime/profile-runtime';
 import { runWecomRegistrationWizard } from '../../wecom/wizard';
 import type { ValidationTransportFactory } from '../../wecom/wizard';
+import { createOwnerBindingCode } from '../../wecom/owner-binding';
 
 export interface ProfileCommandOptions {
   rootDir?: string;
@@ -208,6 +209,23 @@ async function createWecomProfile(
     : createRootConfig(name, profileConfig);
   await saveRootConfig(markPermissionDefaultsMigration(nextRoot, name), configFile);
   if (!root) await writeActiveProfile(rootDir, name);
+  if (!wecom.ownerUserId) {
+    const code = await createOwnerBindingCode(appPaths.profileDir);
+    console.log(`创建者默认拥有管理权限。启动机器人后，请创建者私聊发送以下一次性绑定命令（24 小时有效，请勿转发）：\n/claim-owner ${code}`);
+  }
+}
+
+/** Issue a host-only bootstrap code for an existing ownerless WeCom profile named name. */
+export async function runProfileOwnerCode(name: string, opts: ProfileCommandOptions = {}): Promise<void> {
+  const appPaths = resolveAppPaths({ rootDir: opts.rootDir ?? paths.rootDir, profile: name });
+  await withConfigFileLock(appPaths.configFile, async () => {
+    const root = await loadRootConfig(appPaths.configFile);
+    const profile = root?.profiles[name];
+    if (!profile || profile.channelKind !== 'wecom') throw new Error('未找到企业微信 profile');
+    if (profile.wecom?.ownerUserId) throw new Error('该 profile 已绑定所有者，无需再次绑定');
+    const code = await createOwnerBindingCode(appPaths.profileDir);
+    console.log(`请创建者私聊机器人发送（24 小时有效，旧绑定码已失效）：\n/claim-owner ${code}`);
+  });
 }
 
 /** Build a WeCom ProfileConfig from validated credentials. */
