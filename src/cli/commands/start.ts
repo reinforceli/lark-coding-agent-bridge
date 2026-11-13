@@ -131,7 +131,7 @@ const migrationConflictHandler = async (err: unknown): Promise<boolean> => {
 async function runClassic(opts: StartOptions): Promise<void> {
   const runtime = await resolveProfileRuntime({
     ...opts,
-    allowBootstrap: true,
+    allowBootstrap: !opts.profile,
     handleActiveBridgeMigrationConflict: migrationConflictHandler,
   });
   const { cfg, configPath, appPaths } = runtime;
@@ -174,7 +174,7 @@ async function runClassic(opts: StartOptions): Promise<void> {
 async function runSupervisorConsole(opts: StartOptions): Promise<void> {
   const runtime = await resolveProfileRuntime({
     ...opts,
-    allowBootstrap: true,
+    allowBootstrap: !opts.profile,
     handleActiveBridgeMigrationConflict: migrationConflictHandler,
   });
   const cfg = runtime.cfg;

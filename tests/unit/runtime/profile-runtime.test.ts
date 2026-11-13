@@ -1016,6 +1016,31 @@ describe('profile runtime resolver', () => {
     ).rejects.toThrow(/profile not found/i);
   });
 
+  it('points an explicitly missing profile at the config file being searched', async () => {
+    const root = await tmpRoot();
+    const configFile = join(root, 'config.json');
+    await writeProfileRoot(root, 'claude', {
+      claude: createDefaultProfileConfig({ agentKind: 'claude', accounts: { app } }),
+    });
+
+    await expect(resolveProfileRuntime({
+      config: configFile,
+      profile: 'wx-test',
+      allowBootstrap: false,
+    })).rejects.toThrow(`profile not found: wx-test。当前配置文件 ${configFile}`);
+  });
+
+  it('identifies the searched config path when an explicit profile has no config', async () => {
+    const root = await tmpRoot();
+    const configFile = join(root, 'config.json');
+
+    await expect(resolveProfileRuntime({
+      config: configFile,
+      profile: 'wx-test',
+      allowBootstrap: false,
+    })).rejects.toThrow(`config not initialized: 当前配置文件 ${configFile}`);
+  });
+
   it('bootstraps an explicit missing profile into an existing v2 root config', async () => {
     const root = await tmpRoot();
     const workspace = join(root, 'workspace');

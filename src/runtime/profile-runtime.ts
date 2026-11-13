@@ -158,7 +158,7 @@ export async function resolveProfileRuntime(
           configPath,
         });
       }
-      throw new Error(`profile not found: ${profile}`);
+      throw new Error(`profile not found: ${profile}。当前配置文件 ${configPath} 中没有该 profile。若此前已创建，请设置 LARK_CHANNEL_HOME 为原数据目录，或用 --config 指向原 config.json。`);
     }
     assertRequestedAgentMatchesExistingProfile(profile, profileConfig, requestedAgent);
     const runtimeUpgrade = upgradeLegacyRuntimeDefaults(rootConfig, profile);
@@ -202,6 +202,7 @@ export async function resolveProfileRuntime(
   }
 
   if (!opts.allowBootstrap) {
+    if (explicitProfile) throw new Error(`config not initialized: 当前配置文件 ${configPath} 未包含可用的 profile「${explicitProfile}」。若此前已创建，请设置 LARK_CHANNEL_HOME 为原数据目录，或用 --config 指向原 config.json。`);
     throw new Error('config not initialized');
   }
   const bootstrapAgent = resolveBootstrapAgent(requestedAgent, profile) ?? 'claude';
