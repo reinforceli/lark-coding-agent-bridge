@@ -114,19 +114,49 @@ lark-channel-bridge profile create wx --agent claude --channel wecom \
 lark-channel-bridge run --profile wx
 ```
 
-During creation the bridge performs a Smart-Robot subscribe handshake against the gateway to validate the credentials, and only writes the profile if validation passes (credentials are stored in the `0600`-permission `config.json`). Omit the `--wecom-*` flags in an interactive terminal to be prompted for each. `--wecom-ws-url` overrides the default gateway URL.
+During creation the bridge performs a Smart Robot subscribe handshake against the gateway to validate the credentials, and only writes the profile if validation passes (credentials are stored in the `0600`-permission `config.json`). If the bot ID and secret are omitted, an interactive terminal offers QR code creation/connection or manual entry. The QR code can also be opened through a browser link, expires after five minutes, and can be cancelled with Ctrl-C; this works on Windows and Linux. `--wecom-ws-url` overrides the default gateway URL.
 
-WeCom profiles reuse session, working-directory, multi-profile, and `run/ps/kill` lifecycle management. This bridge does not yet implement WeCom interactive cards. Its text commands are `/help`, `/new`, `/stop`, `/status`, and `/cd <absolute path>` (admin only). Access is fail-closed, with owner/admin bypass and user/chat allowlists. Inbound images/files (with AES decryption) and native streaming are supported. Expired streams continue collecting the final result and proactively deliver it to the DM user or original group. `/new` stops the current run and drains old events before clearing sessions; restart stops the old runtime first.
+WeCom profiles reuse session, working-directory, multi-profile, and `run/ps/kill` lifecycle management. Management commands use plain text and cover settings, access, workspaces, session history, timeouts, and the current instance (see below); Feishu card buttons are unavailable. Access is denied by default except for the owner, admins, and allowlisted users/groups. Inbound images/files (with AES decryption) and native streaming are supported. Expired streams continue collecting the final result and proactively deliver it to the DM user or original group. `/new` stops the current run and drains old events before clearing sessions; restart stops the old runtime first.
 
 Claude/Codex WeCom profiles use a dedicated prompt and CLI environment, with per-message chat/sender context, local attachment paths, and an output directory. Feishu routing variables are removed. Business operations use `wecom-cli` (install version >=1.2.1 and authorize it separately from the WebSocket bot).
 
 The CLI defaults to `<profileDir>/wecom-cli`. On the host, set `WECOM_CLI_CONFIG_DIR` to that absolute directory, run `wecom-cli auth init`, then check `wecom-cli auth show --status`. To reuse an existing authorization, pass `--wecom-cli-config-dir <absolute path>` when creating the profile or set `wecom.cliConfigDir`. Verify the directory belongs to the intended account. Inherited `WECOM_CLI_ACCESS_TOKEN` overrides are removed so this binding takes precedence.
 
-Automatic artifact delivery collects files in `.wecom-output/<run-id>/` or local Markdown links in the final answer. It deduplicates, uploads, and sends them to the originating DM/group: PNG/JPEG up to 10 MiB as images, other files up to 20 MiB as files, at most 10 per run. Failures are reported. The bridge does not scan unrelated workspace files, send common credential files or paths outside the workspace, or continue sending during stop/reset. Output directories remain available for manual cleanup after delivery.
+Automatic artifact delivery collects files from the workspace's `.wecom-output/<run-id>/` or local workspace file links in the final Markdown answer. It deduplicates, uploads, and sends them to the originating DM/group: PNG/JPEG up to 10 MiB as images, other files up to 20 MiB as files, at most 10 per run. Failures are reported. The bridge does not scan the entire workspace, send common credential files, follow symlinks outside the workspace, or continue sending during stop/reset. Output directories remain available for manual cleanup after delivery.
 
 Media downloads connect directly to a validated IP while preserving the original Host and TLS certificate verification. Private/reserved addresses and redirects are rejected, avoiding a second DNS lookup; requests have a 30-second timeout and size limits.
 
-Current limits: new tasks in an active scope are rejected rather than queued, and interactive cards are not implemented. The WebSocket secret remains plaintext in the config (`0600` is a permission, not encryption; Windows access also depends on ACLs); CLI credentials are managed by `wecom-cli`. Mock tests do not replace live-bot validation: verify credentials, DMs/groups, attachments, artifact delivery, and stop/restart before deployment.
+Current limits: tasks in the same conversation run in order; management uses plain text, without Feishu card buttons. The WebSocket secret remains plaintext in the config (`0600` is a permission, not encryption; Windows access also depends on ACLs); CLI credentials are managed by `wecom-cli`. Mock tests do not replace live-bot validation: verify credentials, DMs/groups, attachments, artifact delivery, and stop/restart before deployment. Output directories remain in the workspace for cleanup after delivery.
+
+### WeCom management commands
+
+The creator has management rights after binding their real chat identity. If `--wecom-owner` is omitted, profile creation prints a one-time `/claim-owner <code>` command. The creator must send it in a DM to the bot after startup to become the owner, with all admin rights. The code expires after 24 hours, only its hash is stored, and it is deleted after use; do not share it or send it in a group. A profile with an explicit `--wecom-owner` needs no binding. The first person to message the bot is never made an admin automatically. For an older profile without an owner, run `lark-channel-bridge profile owner-code <profile>` on the host; an already owned profile cannot be claimed again.
+
+Authorized users can use `/help`, `/status`, `/new` (`/reset`), `/stop`, and `/timeout [1-120|off|default]`. `/new` clears the current session, recent attachments, and its timeout override. The idle watchdog applies to later runs and pauses during tool execution. In DMs, `/resume [1-20]` lists compatible recorded history for the current profile, conversation, agent, working directory, and permission mode (five entries by default); `/resume use <token>` restores one. Tokens expire after ten minutes, can be used once, and are bound to the sender. Other users' history, Feishu profiles, unverifiable local history, and history not recorded in the WeCom catalog are excluded.
+
+Only the owner and admins can use the following commands:
+
+| Command | Effect |
+| --- | --- |
+| `/config` | Show current settings, access lists, and available models as text |
+| `/config set <key> <value>` | Save a setting for later runs; the current run keeps its settings |
+| `/config reset <key>` | Restore one setting to its default |
+| `/invite user <userid>` / `/remove user <userid>` | Add/remove a DM allowlist entry |
+| `/invite admin <userid>` / `/remove admin <userid>` | Add/remove an admin; the owner's inherent rights cannot be removed |
+| `/invite group` / `/remove group` | Run in the target group to allow/remove that group |
+| `/invite all group` | Allow groups from which this bot has actually received messages, **not every joined group** |
+| `/cd <absolute or ~/path>` | Stop the old run, switch this conversation's directory, and reset its session |
+| `/ws list` / `/ws save <name>` | List/save a named workspace for this conversation |
+| `/ws use <name>` / `/ws remove <name>` | Switch workspace and reset the session / remove an alias without deleting files |
+| `/ps` / `/exit <id or #1>` | Inspect/stop this WeCom profile only; other profiles and the supervisor keep running |
+| `/reconnect` | Stop the old run and reconnect; a stop failure prevents reconnection |
+| `/doctor [description]` | Run fixed, low-sensitivity checks without executing the description or exposing credentials/raw CLI output |
+
+WeCom `/config` is a **plain-text command**, unlike Feishu/Lark's interactive `/config` card. Use `/config` to list the available keys, `/config set <key> <value>` to change one, or `/config reset <key>` to restore its default. Supported keys are `model` (choose from `/config`), `messageReply` (`stream` or `text`), `showToolCalls` (`true` or `false`), `cotMessages` (`off`, `brief`, or `detailed`), `maxConcurrentRuns` (1–50), and `runIdleTimeoutMinutes` (0–120; 0 disables it). The default model follows the agent default. Access changes use `/invite` and `/remove`, not `/config set`; they take effect immediately, including a fresh access check before queued/preparing runs start. Other settings affect later runs; lowering concurrency does not interrupt a current run.
+
+Changes are saved atomically to the current WeCom profile under the config-file lock. User targets can be a real WeCom `userid`, a known `@userid`, or a resolvable `@name` (for example `/invite admin @name` or `/remove user @name`). Name lookup requires an authorized `wecom-cli` >=1.2.1 and an exact, unique directory match; ambiguous, partial, incomplete, or unauthorized results make no change. Directory IDs and chat callback IDs can belong to different identity systems, so prefer a known chat userid. WeCom `/config` does not expose Feishu's card, lark-cli identity policy, meeting settings, or secret editing. Known groups and history are kept in `wecom-known-groups.json` and `wecom-history.json` under the profile directory.
+
+To validate in a real chat, try `/help` and `/config`, switch `messageReply` for a new message, add/remove a test userid, then try `/ws` and `/resume`. Finally run a task and test `/stop`, `/reconnect`, and `/exit #1` in a test group as appropriate. If Feishu is running alongside it, confirm Feishu still responds. Local tests do not send validation messages to live chats automatically.
 
 ## Commands
 
@@ -346,6 +376,11 @@ pnpm build
 ```
 
 `pnpm test` includes unit, integration, and process-level adapter tests. CI runs on macOS, Ubuntu, and Windows with `pnpm install --frozen-lockfile`, `pnpm test`, `pnpm typecheck`, and `pnpm build`.
+
+## deploy to Product 
+npm install --prefix D:\Programs\nvm4w\nodejs\node_modules\lark-channel-bridge D:\AppServ\www\lark-coding-agent-bridge\lark-channel-bridge-0.8.1.tgz
+Copy the bin and dist directories from the project to D:\Programs\nvm4w\nodejs\node_modules\lark-channel-bridge
+
 
 ## Optional telemetry
 

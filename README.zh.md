@@ -156,6 +156,8 @@ CLI 默认使用 `<profileDir>/wecom-cli` 独立授权目录。在宿主机设�
 | `/reconnect` | 停止旧任务后重新连接；停止失败不继续重连 |
 | `/doctor [描述]` | 固定的低敏诊断，不执行描述中的指令，不回显凭据或原始 CLI 输出 |
 
+企业微信的 `/config` 是**纯文本命令**，与飞书的交互式 `/config` 卡片不同。发送 `/config` 查看可修改项；用 `/config set <key> <value>` 修改单项，用 `/config reset <key>` 恢复默认值。访问权限通过 `/invite` 和 `/remove` 修改，不能用 `/config set` 修改权限。
+
 可修改的 key：`model`（以 `/config` 列表为准）、`messageReply`（`stream`/`text`）、`showToolCalls`（`true`/`false`）、`cotMessages`（`off`/`brief`/`detailed`）、`maxConcurrentRuns`（1–50）、`runIdleTimeoutMinutes`（0–120，0 关闭）。授权修改立即生效，尚在队列或准备阶段的任务在启动前重新检查权限；其他设置影响后续运行，降低并发不会中断已有任务。默认模型表示跟随 agent 默认模型。
 
 配置只写当前企业微信 profile，复用配置文件锁及原子保存。用户参数支持真实企业微信 `userid`、已知账号的 `@userid`，以及 `/invite admin @姓名`、`/remove user @姓名`。姓名通过当前 profile 授权的 wecom-cli 通讯录精确匹配（需 >=1.2.1）；重名、模糊匹配、查询结果不完整或未授权时不修改权限。通讯录 ID 与聊天回调 ID 可能属于不同标识体系，已有聊天账号优先使用已知 userid；不要按显示名自行认定二者相同。本轮不提供交互卡片、密钥修改、飞书 CLI 身份策略和会议设置。已知群与历史分别保存在 profile 目录的 `wecom-known-groups.json`、`wecom-history.json`。
@@ -392,7 +394,7 @@ lark-channel-bridge-0.7.1.tgz
 
 1. 在测试机安装到独立目录，避免覆盖全局正式版：
 
-npm install --prefix D:\bridge-test D:\AppServ\www\lark-coding-agent-bridge\lark-channel-bridge-0.7.1.tgz
+npm install --prefix D:\bridge-test D:\AppServ\www\lark-coding-agent-bridge\lark-channel-bridge-0.8.1.tgz
 
 3. 使用独立测试配置启动：
 
@@ -401,10 +403,13 @@ $env:LARK_CHANNEL_HOME = 'D:\bridge-test-data'
 # 交互输入测试机器人的凭据
 & D:\bridge-test\node_modules\.bin\lark-channel-bridge.cmd profile create wx-test --agent claude --channel wecom
 
-& D:\bridge-test\node_modules\.bin\lark-channel-bridge.cmd run --profile wx-test
+& D:\bridge-test\node_modules\.bin\lark-channel-bridge.cmd run --profile wx-test  
 
 测试机需安装并登录 Claude 或 Codex；测试企业微信业务工具还需安装、授权 wecom-cli。测试机器人也应独立使用，避免同一机器人长连接互相踢下线。
 
+## 部署到生产环境
+npm install --prefix D:\Programs\nvm4w\nodejs\node_modules\lark-channel-bridge D:\AppServ\www\lark-coding-agent-bridge\lark-channel-bridge-0.8.1.tgz
+拷由项目下的bin，dist目录到  D:\Programs\nvm4w\nodejs\node_modules\lark-channel-bridge
 
 ## 可选：遥测（Telemetry）
 

@@ -24,3 +24,4 @@ scripts/
 CHANGELOG.md
 tests-smoke/
 .codegraph
+.pnpm-store
