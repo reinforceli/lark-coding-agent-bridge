@@ -235,8 +235,9 @@ function redactId(value: unknown): unknown {
 
 function emit(level: Level, phase: string, event: string, fields: LogFields = {}): void {
   const ctx = als.getStore() ?? {};
+  const ts = formatLocalTimestamp(loggerOptions.now());
   const entry = sanitizeLogEntry({
-    ts: formatLocalTimestamp(loggerOptions.now()),
+    ts,
     level,
     phase,
     event,
@@ -294,7 +295,19 @@ function emit(level: Level, phase: string, event: string, fields: LogFields = {}
   if (!showOnStdout) return;
 
   const fn = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log;
-  fn(formatStdout(level, phase, event, telemetrySafe.ctx, telemetrySafe.fields));
+  fn(formatRuntimeLogLine(formatStdout(level, phase, event, telemetrySafe.ctx, telemetrySafe.fields), ts));
+}
+
+/**
+ * Format a runtime notice for the terminal or redirected daemon output.
+ * @param message Human-readable log text.
+ * @param timestamp Timestamp already captured for this event, if available.
+ */
+export function formatRuntimeLogLine(
+  message: string,
+  timestamp = formatLocalTimestamp(loggerOptions.now()),
+): string {
+  return `[${timestamp}] ${message.trimStart()}`;
 }
 
 function telemetryPayloadFromEntry(entry: Record<string, unknown>): {

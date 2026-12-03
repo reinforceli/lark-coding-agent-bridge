@@ -278,6 +278,69 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 
 旧版 `sandbox` 字段仍可读取。bridge 保存 profile 后，会把该设置迁移为 canonical `permissions`。
 
+### 按 profile 限制工具
+
+`toolPolicy` 是每个 profile 的可选字段，与 `permissions.defaultAccess` / `maxAccess` 独立。下面都是 **profile 内部的字段片段**，请添加到 `~/.lark-channel/config.json` 的 `profiles.<profile>` 下，不要用片段覆盖整个配置文件。未配置时保持现有工具行为；修改后重启对应 bridge 进程，再用 `/status` 查看是否启用。
+
+| 字段 | 作用 |
+|---|---|
+| `toolPolicy.claude.allowTools` | 内置工具白名单。省略表示不设置白名单；`[]` 表示禁用全部内置工具。 |
+| `toolPolicy.claude.denyTools` | 禁止指定工具或工具调用模式，可单独使用，也可和白名单一起使用。 |
+| `toolPolicy.codex.nativeRules` | 设为 `true` 后，从该 profile 的独立 `CODEX_HOME/rules/` 加载 Codex 原生规则。 |
+
+#### Claude Code
+
+例如只开放 `Read`、`Edit`，并禁止读取指定目录：
+
+```json
+{
+  "toolPolicy": {
+    "claude": {
+      "allowTools": ["Read", "Edit"],
+      "denyTools": ["Read(./secrets/**)"]
+    }
+  }
+}
+```
+
+`allowTools` 会传给 Claude 的 `--tools`。白名单只接受普通内置工具名；`Bash`、`PowerShell`、`Agent`、CLI 特殊值 `default` 以及 MCP 工具名都不能列入。只要配置了 `allowTools`，bridge 还会禁止全部 `mcp__*` 工具。`denyTools` 会传给 `--disallowedTools`，规则可以写工具名或模式，例如 `Read(./secrets/**)`；禁止规则与白名单同时配置时仍生效。规则名须以英文字母或下划线开头，不能包含 `& | < > ^ % "` 或换行，以免 Windows 命令包装器误解析。
+
+若需要保留 shell 工具，同时禁止部分命令，**省略** `allowTools`，只配置禁止名单：
+
+```json
+{
+  "toolPolicy": {
+    "claude": {
+      "denyTools": ["Bash(rm *)", "PowerShell(Remove-Item *)"]
+    }
+  }
+}
+```
+
+这类模式只匹配 Claude 识别的工具调用；通过其他命令、脚本或子进程仍可能产生相同效果。需要文件系统硬隔离时，应同时收紧 `permissions` 或使用操作系统隔离。
+
+#### Codex
+
+Codex 的允许、禁止命令写在原生 `.rules` 文件中；bridge 配置只负责启用规则和选择独立目录：
+
+```json
+{
+  "codex": { "binaryPath": "codex", "inheritCodexHome": false },
+  "toolPolicy": { "codex": { "nativeRules": true } }
+}
+```
+
+`codex.inheritCodexHome` **必须为 `false`**；不能同时设置 `codex.codexHome` 或 `codex.ignoreUserConfig: true`。将至少一个 `.rules` 文件放到 `~/.lark-channel/profiles/<profile>/codex-home/rules/`。Windows 上 `~` 对应当前运行 bridge 的账户目录；若设置了 `LARK_CHANNEL_HOME`，从该目录下的 `profiles/<profile>/codex-home/rules/` 查找。缺少规则文件时任务会在启动 Codex 前失败。独立 `CODEX_HOME` 的登录状态也独立，需要在该目录下完成一次 Codex 登录。
+
+`default.rules` 示例：
+
+```python
+prefix_rule(pattern = ["gh", "pr", "view"], decision = "allow")
+prefix_rule(pattern = ["rm"], decision = "forbidden")
+```
+
+启用后 bridge 不再传 `--ignore-rules`。用 `codex execpolicy check --rules <规则文件> -- <命令>` 测试匹配结果。`allow` 是对匹配命令的原生放行规则，**不是“只允许这些命令”的白名单**；Codex 规则主要控制沙箱外命令，`full` 模式下不能依靠它拦截所有命令或 MCP 工具。项目仍以 `approval_policy="never"` 启动 Codex，需人工批准的规则不会在聊天中弹出交互确认。
+
 ## 数据目录
 
 | 路径 | 内容 |
@@ -293,6 +356,8 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 | `~/.lark-channel/profiles/<profile>/logs/` | 结构化运行日志 |
 | `~/.lark-channel/registry/processes.json` | 本机进程注册表 |
 | `~/.lark-channel/registry/locks/` | profile lock 和 app lock |
+
+终端和后台服务的可读运行日志以事件发生时间开头，例如 `[2026-12-03T10:23:45.123+08:00] ▶ run start …`。时间使用运行机器的本地时区。同时写入 JSONL 的事件，其 `ts` 字段使用同一个时间值。
 
 设置 `LARK_CHANNEL_HOME=/path/to/state` 可以迁移整棵本地状态目录。`LARK_CHANNEL_LOG_DAYS` 可以调整日志保留天数。
 
@@ -383,18 +448,15 @@ pnpm build
 
 `pnpm test` 包含 unit、integration 和 process-level adapter 测试。CI 在 macOS、Ubuntu、Windows 上执行 `pnpm install --frozen-lockfile`、`pnpm test`、`pnpm typecheck` 和 `pnpm build`。
 
-** 已显式构建，打包时跳过重复构建脚本**
-npm pack --ignore-scripts
-
-当前版本生成：
-
-lark-channel-bridge-0.7.1.tgz
+完成上面的构建后，运行 `npm pack --ignore-scripts` 打包当前源码。后续安装命令中的 `<version>` 请替换为 npm 输出的包文件名中的版本号。
 
 包包含编译产物和运行入口，不包含机器人凭据、项目 node_modules；测试机安装时会下载运行依赖。
 
 1. 在测试机安装到独立目录，避免覆盖全局正式版：
 
-npm install --prefix D:\bridge-test D:\AppServ\www\lark-coding-agent-bridge\lark-channel-bridge-0.8.1.tgz
+~~~powershell
+npm install --prefix D:\bridge-test "./lark-channel-bridge-<version>.tgz"
+~~~
 
 3. 使用独立测试配置启动：
 
@@ -407,9 +469,15 @@ $env:LARK_CHANNEL_HOME = 'D:\bridge-test-data'
 
 测试机需安装并登录 Claude 或 Codex；测试企业微信业务工具还需安装、授权 wecom-cli。测试机器人也应独立使用，避免同一机器人长连接互相踢下线。
 
-## 部署到生产环境
-npm install --prefix D:\Programs\nvm4w\nodejs\node_modules\lark-channel-bridge D:\AppServ\www\lark-coding-agent-bridge\lark-channel-bridge-0.8.1.tgz
-拷由项目下的bin，dist目录到  D:\Programs\nvm4w\nodejs\node_modules\lark-channel-bridge
+## 从源码部署到生产环境
+
+在当前源码目录执行以下命令。安装时使用本次打包输出的文件名，然后重启 Bridge 服务。
+
+~~~powershell
+pnpm build
+npm pack --ignore-scripts
+npm install -g "./lark-channel-bridge-<version>.tgz"
+~~~
 
 ## 可选：遥测（Telemetry）
 

@@ -77,6 +77,17 @@ export interface CodexConfig {
   ignoreRules?: boolean;
 }
 
+/** Optional per-profile tool restrictions, independent of filesystem access. */
+export interface ToolPolicyConfig {
+  claude?: {
+    allowTools?: string[];
+    denyTools?: string[];
+  };
+  codex?: {
+    nativeRules: true;
+  };
+}
+
 export interface AttachmentConfig {
   maxCount: number;
   maxBytes: number;
@@ -188,6 +199,7 @@ export interface ProfileConfig {
   };
   sandbox: SandboxConfig;
   permissions: PermissionConfig;
+  toolPolicy?: ToolPolicyConfig;
   permissionSource?: PermissionSource;
   codex?: CodexConfig;
   attachments: AttachmentConfig;
@@ -238,6 +250,7 @@ export interface CreateDefaultProfileConfigInput {
   access?: Partial<ProfileAccess>;
   sandbox?: Partial<SandboxConfig>;
   permissions?: Partial<PermissionConfig>;
+  toolPolicy?: ToolPolicyConfig;
   codex?: CodexConfig;
   secrets?: SecretsConfig;
 }
@@ -275,6 +288,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     };
     sandbox?: Partial<SandboxConfig>;
     permissions?: Partial<PermissionConfig>;
+    toolPolicy?: ToolPolicyConfig;
     codex?: CodexConfig & { flags?: unknown };
     attachments?: Partial<AttachmentConfig>;
     comments?: unknown;
@@ -308,6 +322,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     sandbox: raw.sandbox,
   });
   const sandbox = permissionsToLegacySandbox(permissions);
+  const toolPolicy = normalizeToolPolicy(raw.toolPolicy, raw.agentKind, raw.codex);
   const workspaces = normalizeWorkspaces(raw.workspaces);
   const comments = normalizeComments(raw.comments);
   const meeting = normalizeMeeting(raw.meeting);
@@ -326,6 +341,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     workspaces,
     sandbox,
     permissions,
+    ...(toolPolicy ? { toolPolicy } : {}),
     permissionSource,
     ...(raw.codex ? { codex: normalizeCodex(raw.codex) } : {}),
     attachments: {
@@ -475,6 +491,65 @@ function normalizeCodex(input: CodexConfig & { flags?: unknown }): CodexConfig {
     ignoreRules: input.ignoreRules !== false,
   };
   return codex;
+}
+
+/** Validate tool restrictions before they reach CLI arguments.
+ * @param input Tool policy supplied by the profile.
+ * @param agentKind Agent selected by the profile.
+ * @param codex Codex home settings used to check native rule isolation.
+ */
+function normalizeToolPolicy(
+  input: ToolPolicyConfig | undefined,
+  agentKind: AgentKind,
+  codex: CodexConfig | undefined,
+): ToolPolicyConfig | undefined {
+  if (input === undefined) return undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('toolPolicy must be an object');
+  }
+  if (agentKind === 'claude' && input.codex) throw new Error('toolPolicy.codex requires a Codex profile');
+  if (agentKind === 'codex' && input.claude) throw new Error('toolPolicy.claude requires a Claude profile');
+  const claude = input.claude;
+  if (claude !== undefined && (!claude || typeof claude !== 'object' || Array.isArray(claude))) {
+    throw new Error('toolPolicy.claude must be an object');
+  }
+  for (const field of Object.keys(claude ?? {})) {
+    if (field !== 'allowTools' && field !== 'denyTools') {
+      throw new Error(`unknown toolPolicy.claude field: ${field}`);
+    }
+  }
+  const allowTools = normalizeToolNames(claude?.allowTools, 'allowTools');
+  const denyTools = normalizeToolNames(claude?.denyTools, 'denyTools');
+  if (allowTools?.some((tool) => !/^[A-Za-z][A-Za-z0-9_]*$/.test(tool) ||
+      ['bash', 'powershell', 'agent', 'default'].includes(tool.toLowerCase()) || tool.toLowerCase().startsWith('mcp__'))) {
+    throw new Error('toolPolicy.claude.allowTools accepts only non-shell built-in tools');
+  }
+  if (denyTools?.some((tool) => !/^[A-Za-z_]/.test(tool) || /[&|<>^%"\r\n]/.test(tool))) {
+    throw new Error('toolPolicy.claude.denyTools contains unsupported command characters');
+  }
+  const nativeRules = input.codex?.nativeRules;
+  if (input.codex !== undefined && nativeRules !== true) {
+    throw new Error('toolPolicy.codex.nativeRules must be true');
+  }
+  if (nativeRules && (codex?.inheritCodexHome !== false || codex?.codexHome || codex?.ignoreUserConfig === true)) {
+    throw new Error('toolPolicy.codex.nativeRules requires inheritCodexHome=false, no codexHome, and ignoreUserConfig=false');
+  }
+  return {
+    ...(claude ? { claude: { ...(allowTools ? { allowTools } : {}), ...(denyTools ? { denyTools } : {}) } } : {}),
+    ...(nativeRules ? { codex: { nativeRules: true } } : {}),
+  };
+}
+
+/** Preserve the distinction between an omitted whitelist and an empty whitelist.
+ * @param input Tool names or patterns from the profile.
+ * @param field Field name used in validation errors.
+ */
+function normalizeToolNames(input: unknown, field: string): string[] | undefined {
+  if (input === undefined) return undefined;
+  if (!Array.isArray(input) || input.some((value) => typeof value !== 'string' || !value.trim())) {
+    throw new Error(`toolPolicy.claude.${field} must be a string array`);
+  }
+  return input.map((value: string) => value.trim());
 }
 
 function normalizeComments(_input: unknown): CommentConfig {

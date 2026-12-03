@@ -272,6 +272,69 @@ Mode mapping:
 
 The legacy `sandbox` field is still readable for old configs. After the bridge saves the profile, it migrates that setting to canonical `permissions`.
 
+### Per-profile tool restrictions
+
+`toolPolicy` is optional and independent of `permissions.defaultAccess` / `maxAccess`. The examples below are **fields inside a profile**: add them under `profiles.<profile>` in `~/.lark-channel/config.json`; do not replace the entire config file. An omitted policy preserves the existing tool behavior. Restart the bridge process after changing it, then check `/status`.
+
+| Field | Effect |
+|---|---|
+| `toolPolicy.claude.allowTools` | Built-in tool allowlist. Omit it for no allowlist; `[]` disables all built-in tools. |
+| `toolPolicy.claude.denyTools` | Deny tool names or matching tool calls, with or without an allowlist. |
+| `toolPolicy.codex.nativeRules` | Set to `true` to load native Codex rules from this profile's isolated `CODEX_HOME/rules/`. |
+
+#### Claude Code
+
+For example, allow `Read` and `Edit` while denying reads from a specific directory:
+
+```json
+{
+  "toolPolicy": {
+    "claude": {
+      "allowTools": ["Read", "Edit"],
+      "denyTools": ["Read(./secrets/**)"]
+    }
+  }
+}
+```
+
+`allowTools` is passed to Claude's `--tools`. It accepts plain built-in tool names; `Bash`, `PowerShell`, `Agent`, the CLI special value `default`, and MCP tool names are rejected. Whenever `allowTools` is present, the bridge also denies every `mcp__*` tool. `denyTools` is passed to `--disallowedTools`; entries can be tool names or patterns such as `Read(./secrets/**)`. Deny rules still apply when an allowlist is present. Names must start with a letter or underscore and cannot contain `& | < > ^ % "` or a newline, which could be misread by the Windows command wrapper.
+
+To keep shell tools while denying selected commands, **omit** `allowTools` and use only deny rules:
+
+```json
+{
+  "toolPolicy": {
+    "claude": {
+      "denyTools": ["Bash(rm *)", "PowerShell(Remove-Item *)"]
+    }
+  }
+}
+```
+
+These patterns match tool calls Claude recognizes. Another command, script, or subprocess may still achieve the same effect. For a hard filesystem boundary, also tighten `permissions` or use OS isolation.
+
+#### Codex
+
+Put Codex command allow and deny rules in native `.rules` files. The bridge config enables them and selects an isolated directory:
+
+```json
+{
+  "codex": { "binaryPath": "codex", "inheritCodexHome": false },
+  "toolPolicy": { "codex": { "nativeRules": true } }
+}
+```
+
+`codex.inheritCodexHome` **must be `false`**. Do not also set `codex.codexHome` or `codex.ignoreUserConfig: true`. Put at least one `.rules` file under `~/.lark-channel/profiles/<profile>/codex-home/rules/`. On Windows, `~` is the home of the account running the bridge. If `LARK_CHANNEL_HOME` is set, use its `profiles/<profile>/codex-home/rules/` directory instead. A run fails before spawning Codex when the rules file is missing. The isolated `CODEX_HOME` also has separate login state, so sign in to Codex for that directory.
+
+Example `default.rules`:
+
+```python
+prefix_rule(pattern = ["gh", "pr", "view"], decision = "allow")
+prefix_rule(pattern = ["rm"], decision = "forbidden")
+```
+
+The bridge then omits `--ignore-rules`. Check a match with `codex execpolicy check --rules <rules-file> -- <command>`. An `allow` rule permits matching commands under Codex's native policy; it does **not** mean “deny every other command.” Native rules primarily govern commands outside the sandbox and do not form a strict command or MCP tool allowlist in `full` mode. The bridge still launches Codex with `approval_policy="never"`, so rules requiring interactive approval cannot prompt through chat.
+
 ## Data directories
 
 | Path | Content |
@@ -287,6 +350,8 @@ The legacy `sandbox` field is still readable for old configs. After the bridge s
 | `~/.lark-channel/profiles/<profile>/logs/` | Structured run logs |
 | `~/.lark-channel/registry/processes.json` | Local process registry |
 | `~/.lark-channel/registry/locks/` | Profile and app locks |
+
+Readable runtime logs in the terminal and daemon output start with the event time, for example `[2026-12-03T10:23:45.123+08:00] ▶ run start …`. The time uses the host's local offset. Events also written to JSONL use the same value in their `ts` field.
 
 Set `LARK_CHANNEL_HOME=/path/to/state` to move all local bridge state. `LARK_CHANNEL_LOG_DAYS` overrides log retention.
 
@@ -377,9 +442,16 @@ pnpm build
 
 `pnpm test` includes unit, integration, and process-level adapter tests. CI runs on macOS, Ubuntu, and Windows with `pnpm install --frozen-lockfile`, `pnpm test`, `pnpm typecheck`, and `pnpm build`.
 
-## deploy to Product 
-npm install --prefix D:\Programs\nvm4w\nodejs\node_modules\lark-channel-bridge D:\AppServ\www\lark-coding-agent-bridge\lark-channel-bridge-0.8.1.tgz
-Copy the bin and dist directories from the project to D:\Programs\nvm4w\nodejs\node_modules\lark-channel-bridge
+## Deploy from source
+
+Build and package the current checkout before installing it:
+
+~~~bash
+pnpm build
+npm pack --ignore-scripts
+~~~
+
+Install the filename printed by npm with `npm install -g ./lark-channel-bridge-<version>.tgz`. Replace the placeholder with the version in the generated filename, then restart the Bridge service.
 
 
 ## Optional telemetry

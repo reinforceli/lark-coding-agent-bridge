@@ -291,7 +291,9 @@ function upgradeLegacyRuntimeDefaults(
   const nextPermissions = shouldUpgradeClaudeDefaultPermissions
     ? { defaultAccess: 'full' as const, maxAccess: 'full' as const }
     : profileConfig.permissions;
-  const legacyCodexDefaults = profileConfig.permissionSource !== 'permissions';
+  const legacyCodexDefaults =
+    profileConfig.permissionSource !== 'permissions' &&
+    !profileConfig.toolPolicy?.codex?.nativeRules;
   const legacyIsolatedCodexHome =
     legacyCodexDefaults &&
     profileConfig.agentKind === 'codex' &&

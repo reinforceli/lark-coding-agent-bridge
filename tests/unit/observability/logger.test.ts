@@ -94,12 +94,19 @@ describe('profile logger observability', () => {
     });
     log.warn('outbound', 'markdown-stream-fallback', { err: 'cardid is invalid' });
 
-    expect(out.mock.calls.map((call) => String(call[0]))).toEqual([
+    const stdout = out.mock.calls.map(([line]) => String(line));
+    const prefix = /^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2})\] /;
+    for (const line of [...stdout, String(warn.mock.calls[0]?.[0])]) {
+      const timestamp = line.match(prefix)?.[1];
+      expect(timestamp).toBeDefined();
+      expect(Date.parse(timestamp!)).toBe(Date.parse('2026-05-25T12:34:56.000Z'));
+    }
+    expect(stdout.map((line) => line.replace(prefix, ''))).toEqual([
       '▸ topic/- scope=abcdef sender=...123456 msg=654321: hello',
-      '  ▶ run start scope=abcdef run=123456 queue=7ms',
-      '  ✓ run normal scope=abcdef run=123456 duration=3m22s',
-      '  ◇ cot created message=456789 cot=123456',
-      '  ↗ sent markdown scope=abcdef thread=111111 msg=222222',
+      '▶ run start scope=abcdef run=123456 queue=7ms',
+      '✓ run normal scope=abcdef run=123456 duration=3m22s',
+      '◇ cot created message=456789 cot=123456',
+      '↗ sent markdown scope=abcdef thread=111111 msg=222222',
     ]);
     expect(String(warn.mock.calls[0]?.[0])).toContain('markdown stream fallback');
 

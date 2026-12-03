@@ -569,7 +569,7 @@ describe('profile runtime resolver', () => {
     expect(runtime.appPaths.profileDir).toBe(join(root, 'profiles', 'codex-dev'));
   });
 
-  it('canonicalizes legacy Codex sandbox while fixing old Codex runtime defaults', async () => {
+  it.each([false, true])('canonicalizes legacy Codex sandbox with native rules enabled=%s', async (nativeRules) => {
     const root = await tmpRoot();
     const legacyCodex = createDefaultProfileConfig({
       agentKind: 'codex',
@@ -585,6 +585,7 @@ describe('profile runtime resolver', () => {
     delete legacyCodex.permissions;
     delete legacyCodex.permissionSource;
     (legacyCodex.codex as { inheritCodexHome?: boolean }).inheritCodexHome = false;
+    if (nativeRules) legacyCodex.toolPolicy = { codex: { nativeRules } };
     await writeProfileRoot(root, 'codex-dev', {
       'codex-dev': legacyCodex,
     });
@@ -607,7 +608,7 @@ describe('profile runtime resolver', () => {
       defaultMode: 'read-only',
       maxMode: 'read-only',
     });
-    expect(runtime.profileConfig.codex?.inheritCodexHome).toBe(true);
+    expect(runtime.profileConfig.codex?.inheritCodexHome).toBe(!nativeRules);
     expect(runtime.profileConfig.codex?.ignoreUserConfig).toBe(false);
     expect(saved.profiles['codex-dev']?.permissions).toEqual({
       defaultAccess: 'read-only',
@@ -615,8 +616,11 @@ describe('profile runtime resolver', () => {
     });
     expect(saved.profiles['codex-dev']).not.toHaveProperty('sandbox');
     expect(saved.profiles['codex-dev']).not.toHaveProperty('permissionSource');
-    expect(saved.profiles['codex-dev']?.codex?.inheritCodexHome).toBe(true);
+    expect(saved.profiles['codex-dev']?.codex?.inheritCodexHome).toBe(!nativeRules);
     expect(saved.profiles['codex-dev']?.codex?.ignoreUserConfig).toBe(false);
+    const reloaded = await resolveProfileRuntime({ config: join(root, 'config.json') });
+    expect(reloaded.profileConfig.codex?.inheritCodexHome).toBe(!nativeRules);
+    expect(reloaded.profileConfig.toolPolicy?.codex?.nativeRules).toBe(nativeRules ? true : undefined);
   });
 
   it('upgrades legacy Claude workspace sandbox default to full access', async () => {

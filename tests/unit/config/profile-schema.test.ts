@@ -16,6 +16,50 @@ const app = {
 };
 
 describe('profile schema', () => {
+  it('rejects misspelled Claude tool policy fields', () => {
+    expect(() => normalizeProfileConfig({
+      schemaVersion: 2, agentKind: 'claude', accounts: { app },
+      toolPolicy: { claude: { disallowedTools: ['Bash'] } },
+    })).toThrow('unknown toolPolicy.claude field: disallowedTools');
+  });
+
+  it('normalizes a Claude tool whitelist and deny rules', () => {
+    const cfg = createDefaultProfileConfig({
+      agentKind: 'claude',
+      accounts: { app },
+      toolPolicy: { claude: { allowTools: [' Read ', 'Edit'], denyTools: ['Edit(./secret/**)'] } },
+    });
+    expect(cfg.toolPolicy).toEqual({
+      claude: { allowTools: ['Read', 'Edit'], denyTools: ['Edit(./secret/**)'] },
+    });
+    expect(() => createDefaultProfileConfig({
+      agentKind: 'claude', accounts: { app },
+      toolPolicy: { claude: { allowTools: ['Bash'] } },
+    })).toThrow('only non-shell built-in tools');
+    expect(() => createDefaultProfileConfig({
+      agentKind: 'claude', accounts: { app },
+      toolPolicy: { claude: { allowTools: ['default'] } },
+    })).toThrow('only non-shell built-in tools');
+  });
+
+  it('requires an isolated Codex home for native tool rules', () => {
+    const cfg = createDefaultProfileConfig({
+      agentKind: 'codex', accounts: { app },
+      codex: { binaryPath: 'codex', inheritCodexHome: false },
+      toolPolicy: { codex: { nativeRules: true } },
+    });
+    expect(cfg.toolPolicy?.codex?.nativeRules).toBe(true);
+    expect(() => createDefaultProfileConfig({
+      agentKind: 'codex', accounts: { app }, codex: { binaryPath: 'codex' },
+      toolPolicy: { codex: { nativeRules: true } },
+    })).toThrow('requires inheritCodexHome=false');
+    expect(() => createDefaultProfileConfig({
+      agentKind: 'codex', accounts: { app },
+      codex: { binaryPath: 'codex', inheritCodexHome: false, ignoreUserConfig: true },
+      toolPolicy: { codex: { nativeRules: true } },
+    })).toThrow('ignoreUserConfig=false');
+  });
+
   it('defaults Claude sandbox to danger-full-access through canonical permissions', () => {
     const cfg = createDefaultProfileConfig({
       agentKind: 'claude',

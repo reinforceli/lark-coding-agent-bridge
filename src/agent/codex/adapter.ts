@@ -2,6 +2,7 @@ import { stopProcessTree } from '../../platform/process-tree';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { join } from 'node:path';
+import { readdir } from 'node:fs/promises';
 import type { SandboxMode } from '../../config/profile-schema';
 import { log } from '../../core/logger';
 import { mergeProcessEnv, spawnProcess, type SpawnedProcessByStdio } from '../../platform/spawn';
@@ -27,6 +28,7 @@ export interface CodexAdapterOptions {
   inheritCodexHome?: boolean;
   ignoreUserConfig?: boolean;
   ignoreRules?: boolean;
+  nativeRules?: boolean;
   sandbox?: SandboxMode;
   stopGraceMs?: number;
   larkChannel?: LarkChannelEnvContext;
@@ -46,6 +48,7 @@ export class CodexAdapter implements AgentAdapter {
   private readonly inheritCodexHome: boolean;
   private readonly ignoreUserConfig: boolean;
   private readonly ignoreRules: boolean;
+  private readonly nativeRules: boolean;
   private readonly sandbox: SandboxMode;
   private readonly defaultStopGraceMs: number;
   private readonly larkChannel: LarkChannelEnvContext | undefined;
@@ -59,6 +62,10 @@ export class CodexAdapter implements AgentAdapter {
     this.inheritCodexHome = opts.inheritCodexHome !== false;
     this.ignoreUserConfig = opts.ignoreUserConfig === true;
     this.ignoreRules = opts.ignoreRules !== false;
+    this.nativeRules = opts.nativeRules === true;
+    if (this.nativeRules && (this.inheritCodexHome || this.codexHome || this.ignoreUserConfig)) {
+      throw new Error('nativeRules requires an isolated Codex home');
+    }
     this.sandbox = opts.sandbox ?? 'danger-full-access';
     this.defaultStopGraceMs = opts.stopGraceMs ?? 5000;
     this.larkChannel = opts.larkChannel;
@@ -83,6 +90,21 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async prepareRun(): Promise<void> {
+    if (this.nativeRules) {
+      const rulesDir = join(this.profileStateDir, 'codex-home', 'rules');
+      try {
+        const entries = await readdir(rulesDir, { withFileTypes: true });
+        if (!entries.some((entry) => entry.isFile() && entry.name.endsWith('.rules'))) {
+          throw new Error('No .rules file found');
+        }
+      } catch (err) {
+        throw new SpawnFailed(
+          'toolPolicy.codex.nativeRules requires a .rules file in this profile’s codex-home/rules directory',
+          err,
+          'codex-native-rules-unavailable',
+        );
+      }
+    }
     const availability = await this.checkAvailability();
     if (!availability.ok) {
       throw new SpawnFailed(
@@ -105,7 +127,7 @@ export class CodexAdapter implements AgentAdapter {
       threadId: opts.threadId,
       images: opts.images,
       ignoreUserConfig: this.ignoreUserConfig,
-      ignoreRules: this.ignoreRules,
+      ignoreRules: this.nativeRules ? false : this.ignoreRules,
       model: opts.model,
     });
     const envOverrides: NodeJS.ProcessEnv = this.wecomChannel ? buildWecomChannelEnv(this.wecomChannel) : buildLarkChannelEnv(this.larkChannel);

@@ -768,12 +768,13 @@ function runtimeAccessStatus(
       value: accessToClaudePermissionMode(
         profileConfig.permissions.defaultAccess,
         profileConfig.permissions,
-      ),
+      ) + (profileConfig.toolPolicy?.claude ? ' + toolPolicy' : ''),
     };
   }
   return {
     label: 'sandbox',
-    value: `${profileConfig.sandbox.defaultMode}/${profileConfig.sandbox.maxMode}`,
+    value: `${profileConfig.sandbox.defaultMode}/${profileConfig.sandbox.maxMode}` +
+      (profileConfig.toolPolicy?.codex?.nativeRules ? ' + 原生规则（仅沙箱外命令）' : ''),
   };
 }
 

@@ -84,6 +84,32 @@ describe('WeCom adapter routing', () => {
 });
 
 describe('ClaudeAdapter system prompt wiring', () => {
+  it('passes tool allow and deny rules on fresh and resumed runs', () => {
+    const child = fakeChild();
+    spawnMock.spawnProcess.mockReturnValue(child);
+    const adapter = new ClaudeAdapter({ toolPolicy: {
+      allowTools: ['Read', 'Edit'], denyTools: ['Edit(./secret/**)'],
+    } });
+    adapter.run({ runId: 'fresh', prompt: 'hi', cwd: '/tmp' });
+    adapter.run({ runId: 'resume', prompt: 'hi', cwd: '/tmp', sessionId: 'session-1' });
+    for (const [, args] of spawnMock.spawnProcess.mock.calls) {
+      expect(args).toContain('--tools');
+      expect(args.slice(args.indexOf('--tools') + 1, args.indexOf('--disallowedTools')))
+        .toEqual(['Read', 'Edit']);
+      expect(args.slice(args.indexOf('--disallowedTools') + 1, args.indexOf('--disallowedTools') + 3))
+        .toEqual(['Edit(./secret/**)', 'mcp__*']);
+    }
+  });
+
+  it('passes an empty whitelist as an empty --tools value', () => {
+    spawnMock.spawnProcess.mockReturnValue(fakeChild());
+    new ClaudeAdapter({ toolPolicy: { allowTools: [] } })
+      .run({ runId: 'empty', prompt: 'hi', cwd: '/tmp' });
+    const args = spawnMock.spawnProcess.mock.calls[0]![1] as string[];
+    expect(args[args.indexOf('--tools') + 1]).toBe('');
+    expect(args).toContain('mcp__*');
+  });
+
   it('finishes reading when a stopped process exited before the stream was consumed', async () => {
     const child = fakeChild();
     child.exitCode = 1;
@@ -136,6 +162,21 @@ describe('ClaudeAdapter system prompt wiring', () => {
 });
 
 describe('CodexAdapter system prompt wiring', () => {
+  it('loads profile rules from an isolated Codex home when tool policy is enabled', () => {
+    spawnMock.spawnProcess.mockReturnValue(fakeChild());
+    const profileDir = resolve('test-codex-rules-profile');
+    const profile = createDefaultProfileConfig({
+      agentKind: 'codex', channelKind: 'wecom',
+      wecom: { botId: 'b', secret: 's' },
+      codex: { binaryPath: 'codex', inheritCodexHome: false },
+      toolPolicy: { codex: { nativeRules: true } },
+    });
+    createRuntimeAgent(profile, { profileDir }).run({ runId: 'r', prompt: 'hi', cwd: '/tmp' });
+    const [, args, options] = spawnMock.spawnProcess.mock.calls[0]!;
+    expect(args).not.toContain('--ignore-rules');
+    expect(options.env.CODEX_HOME).toBe(resolve(profileDir, 'codex-home'));
+  });
+
   function codexAdapter(): CodexAdapter {
     return new CodexAdapter({
       binary: '/usr/local/bin/codex',

@@ -30,6 +30,28 @@ describe('logger redaction', () => {
     await rm(logsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
   });
 
+  it('uses the same event timestamp in human-readable output and JSONL', async () => {
+    log.info('run', 'started', { runId: 'run-1' });
+    log.info('run', 'completed', { runId: 'run-1', result: 'normal', durationMs: 42 });
+    log.warn('test', 'warning');
+    log.fail('test', new Error('failure'));
+    await flushLogger();
+
+    const entries = (await readTodayLog()).trim().split('\n')
+      .map((line) => JSON.parse(line) as { event: string; ts: string });
+    const expectTimestamp = (event: string, message: string) => {
+      const ts = entries.find((entry) => entry.event === event)?.ts;
+      expect(ts).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$/);
+      expect(Date.parse(ts!)).toBe(Date.parse('2026-05-25T12:00:00.000Z'));
+      return expect.stringContaining(`[${ts}] ${message}`);
+    };
+    expect(console.log).toHaveBeenCalledWith(expectTimestamp('started', '▶ run start'));
+    expect(console.log).toHaveBeenCalledWith(expectTimestamp('completed', '✓ run normal'));
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('duration=42ms'));
+    expect(console.warn).toHaveBeenCalledWith(expectTimestamp('warning', '⚠ [test.warning]'));
+    expect(console.error).toHaveBeenCalledWith(expectTimestamp('fail', '✗ [test.fail]'));
+  });
+
   it('redacts sensitive substrings inside arbitrary string fields before writing logs', async () => {
     log.warn('agent', 'stderr', {
       line:

@@ -19,7 +19,7 @@ import {
 } from '../../config/profile-schema';
 import type { AppConfig } from '../../config/schema';
 import { isComplete } from '../../config/schema';
-import { configureLogger, gcOldLogs, log, reportError } from '../../core/logger';
+import { configureLogger, formatRuntimeLogLine, gcOldLogs, log, reportError } from '../../core/logger';
 import { loadTelemetryAdapter, telemetry } from '../../core/telemetry';
 import { gcMediaCache } from '../../media/cache';
 import { startUiServer } from '../../ui/server';
@@ -161,7 +161,7 @@ async function runClassic(opts: StartOptions): Promise<void> {
       throw err; // unhandled → surfaced to the CLI top-level handler (exit 1)
     }
   }
-  console.log(`✓ profile「${appPaths.profile}」已上线（前台运行，Ctrl-C 退出）`);
+  console.log(formatRuntimeLogLine(`✓ profile「${appPaths.profile}」已上线（前台运行，Ctrl-C 退出）`));
 
   await parkWithShutdown(supervisor, appPaths, undefined, undefined);
 }
@@ -210,7 +210,7 @@ async function runSupervisorConsole(opts: StartOptions): Promise<void> {
   try {
     uiServer = await startUiServer({ supervisor, version: pkg.version, rootDir: appPaths.rootDir });
     await writeUiSidecar(appPaths.hostUiFile, uiServer, new Date().toISOString());
-    console.log(`✓ 控制台：${uiServer.url}`);
+    console.log(formatRuntimeLogLine(`✓ 控制台：${uiServer.url}`));
   } catch (err) {
     log.warn('ui', 'server-start-failed', { err: String(err) });
   }
@@ -218,10 +218,12 @@ async function runSupervisorConsole(opts: StartOptions): Promise<void> {
   // Auto-start only the active profile; others start on demand from the console.
   try {
     await supervisor.startProfile(appPaths.profile);
-    console.log(`✓ profile「${appPaths.profile}」已上线`);
+    console.log(formatRuntimeLogLine(`✓ profile「${appPaths.profile}」已上线`));
   } catch (err) {
     console.warn(
-      `⚠️ active profile「${appPaths.profile}」启动失败：${err instanceof Error ? err.message : String(err)}`,
+      formatRuntimeLogLine(
+        `⚠️ active profile「${appPaths.profile}」启动失败：${err instanceof Error ? err.message : String(err)}`,
+      ),
     );
     log.warn('supervisor', 'active-start-failed', { profile: appPaths.profile, err: String(err) });
   }
@@ -245,7 +247,7 @@ function parkWithShutdown(
   const shutdown = async (sig: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`\n收到 ${sig}，正在关闭...`);
+    console.log(formatRuntimeLogLine(`收到 ${sig}，正在关闭...`));
     if (uiServer) {
       await uiServer.close().catch(() => {});
       await removeUiSidecar(appPaths.hostUiFile);

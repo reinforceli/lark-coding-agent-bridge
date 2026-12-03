@@ -16,7 +16,8 @@ import {
   type WorkingDirectoryResolveResult,
 } from '../policy/workspace';
 import type { RunExecution, RunExecutor } from '../runtime/run-executor';
-import { RunRejected, type RunRejectedCode } from '../runtime/errors';
+import { log } from '../core/logger';
+import { RunRejected, SpawnFailed, type RunRejectedCode } from '../runtime/errors';
 import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
@@ -48,7 +49,8 @@ export interface StartRunFlowInput {
 export type RunFlowRejectCode =
   | WorkingDirectoryRejectReason
   | RunPolicyReject['rejectReason']['code']
-  | RunRejectedCode;
+  | RunRejectedCode
+  | 'codex-native-rules-unavailable';
 
 export type StartRunFlowResult =
   | {
@@ -162,6 +164,17 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       observability: input.observability,
     });
   } catch (err) {
+    if (err instanceof SpawnFailed && err.code === 'codex-native-rules-unavailable') {
+      log.warn('agent', err.code, { profile: input.observability?.profile, err: err.message });
+      return {
+        ok: false,
+        rejectReason: {
+          code: err.code,
+          userVisible: 'Codex 原生规则文件缺失或规则目录无法读取，请联系管理员检查当前配置。',
+        },
+        workspace,
+      };
+    }
     if (err instanceof RunRejected) {
       return {
         ok: false,

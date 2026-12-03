@@ -1,7 +1,8 @@
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { claudeCapability } from '../../../src/agent/capability';
+import { claudeCapability, codexCapability } from '../../../src/agent/capability';
+import { CodexAdapter } from '../../../src/agent/codex/adapter';
 import { ActiveRuns } from '../../../src/bot/active-runs';
 import { startRunFlow } from '../../../src/bot/run-flow';
 import { ProcessPool } from '../../../src/bot/process-pool';
@@ -19,6 +20,44 @@ afterEach(async () => {
 });
 
 describe('IM run flow', () => {
+  it('returns a path-free chat reply when Codex native rules are missing', async () => {
+    const h = await createHarness();
+    h.workspaces.setCwd('chat-1', h.tmp.workspace);
+    const profileConfig = createDefaultProfileConfig({
+      agentKind: 'codex',
+      accounts: h.profileConfig.accounts,
+      codex: { binaryPath: 'codex', inheritCodexHome: false },
+      toolPolicy: { codex: { nativeRules: true } },
+    });
+    const executor = new RunExecutor({
+      agent: new CodexAdapter({
+        binary: 'codex', profileStateDir: h.tmp.profile, inheritCodexHome: false, nativeRules: true,
+      }),
+      pool: new ProcessPool(() => 1),
+      activeRuns: new ActiveRuns(),
+    });
+    const result = await startRunFlow({
+      scopeId: 'chat-1',
+      scope: { source: 'im', chatId: 'chat-1', actorId: 'ou_user' },
+      prompt: 'hello',
+      attachments: [],
+      access: { ok: true, reason: 'allowed-user' },
+      capability: codexCapability(profileConfig),
+      profileConfig,
+      sessions: h.sessions,
+      workspaces: h.workspaces,
+      executor,
+      now: Date.now(),
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      rejectReason: {
+        code: 'codex-native-rules-unavailable',
+        userVisible: 'Codex 原生规则文件缺失或规则目录无法读取，请联系管理员检查当前配置。',
+      },
+    });
+  });
+
   it('rejects missing cwd without falling back to the user home', async () => {
     const h = await createHarness();
 

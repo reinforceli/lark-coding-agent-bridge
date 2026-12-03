@@ -50,11 +50,15 @@ export function createRuntimeAgent(
       inheritCodexHome: codex.inheritCodexHome === true,
       ignoreUserConfig: codex.ignoreUserConfig === true,
       ignoreRules: codex.ignoreRules !== false,
+      nativeRules: profileConfig.toolPolicy?.codex?.nativeRules === true,
       sandbox: profileConfig.sandbox.defaultMode,
       ...(wecomChannel ? { wecomChannel } : { larkChannel }),
     });
   }
-  return new ClaudeAdapter(wecomChannel ? { wecomChannel } : { larkChannel });
+  return new ClaudeAdapter({
+    ...(wecomChannel ? { wecomChannel } : { larkChannel }),
+    toolPolicy: profileConfig.toolPolicy?.claude,
+  });
 }
 
 export async function checkRuntimeAgentAvailability(agent: AgentAdapter): Promise<AgentAvailability> {

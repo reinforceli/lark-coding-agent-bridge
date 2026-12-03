@@ -27,6 +27,18 @@ async function tmpRoot(): Promise<string> {
 }
 
 describe('profile store canonical serialization', () => {
+  it('preserves a profile tool policy across save and load', async () => {
+    const root = await tmpRoot();
+    const configPath = join(root, 'config.json');
+    const profile = createDefaultProfileConfig({
+      agentKind: 'claude', accounts: { app },
+      toolPolicy: { claude: { allowTools: [], denyTools: ['Read(./secret/**)'] } },
+    });
+    await saveRootConfig(createRootConfig('default', profile), configPath);
+    const loaded = await loadRootConfig(configPath);
+    expect(loaded?.profiles.default?.toolPolicy).toEqual(profile.toolPolicy);
+  });
+
   it('saves stored root and profile config without unknown root fields or runtime-only profile fields', async () => {
     const root = await tmpRoot();
     const configPath = join(root, 'config.json');

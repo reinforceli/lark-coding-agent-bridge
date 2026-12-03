@@ -39,7 +39,7 @@ import {
   getShowToolCalls,
 } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
-import { log, reportMetric, withTrace } from '../core/logger';
+import { formatRuntimeLogLine, log, reportMetric, withTrace } from '../core/logger';
 import { MediaCache, type LocalAttachment } from '../media/cache';
 import {
   toPolicyAttachment,
@@ -396,9 +396,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       reportMetric('ws_reconnect', 1, { kind: 'ws' });
       // Stdout escalation — surface jitter that's hidden in the file log.
       if (consecutiveReconnects === 3) {
-        console.error('⚠️ 已连续重连 3 次,网络可能不稳。');
+        console.error(formatRuntimeLogLine('⚠️ 已连续重连 3 次,网络可能不稳。'));
       } else if (consecutiveReconnects === 10) {
-        console.error('❌ 已连续重连 10 次,建议在飞书发 /reconnect 或重启 bot。');
+        console.error(formatRuntimeLogLine('❌ 已连续重连 10 次,建议在飞书发 /reconnect 或重启 bot。'));
       }
     },
     reconnected: () => {
@@ -491,7 +491,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     appId: cfg.accounts.app.id,
     procId: controls.processId,
   });
-  console.log('正在监听消息。按 Ctrl+C 退出。\n');
+  console.log(formatRuntimeLogLine('正在监听消息。按 Ctrl+C 退出。\n'));
 
   // App-level keepalive: 15s probe + wake-up detection + HTTP reachability.
   // Defense-in-depth — the SDK's pingTimeout watchdog handles half-dead WS,

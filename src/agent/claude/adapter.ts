@@ -10,6 +10,7 @@ import { buildBridgeSystemPrompt } from '../bridge-system-prompt';
 import { buildLarkChannelEnv, type LarkChannelEnvContext } from '../lark-channel-env';
 import { buildWecomChannelEnv, WECOM_SYSTEM_PROMPT, type WecomChannelEnvContext } from '../wecom-channel-env';
 import { checkAgentAvailability, type AgentAvailability } from '../preflight';
+import type { ToolPolicyConfig } from '../../config/profile-schema';
 import {
   CLAUDE_DEFAULT_PERMISSION_MODE,
   type AgentAdapter,
@@ -22,6 +23,7 @@ import { translateEvent } from './stream-json';
 
 export interface ClaudeAdapterOptions {
   binary?: string;
+  toolPolicy?: ToolPolicyConfig['claude'];
   larkChannel?: LarkChannelEnvContext;
   /** WeCom CLI authorization binding; selects the WeCom prompt and environment. */
   wecomChannel?: WecomChannelEnvContext;
@@ -34,12 +36,14 @@ export class ClaudeAdapter implements AgentAdapter {
   readonly displayName = 'Claude Code';
 
   private readonly binary: string;
+  private readonly toolPolicy: ToolPolicyConfig['claude'];
   private readonly larkChannel: LarkChannelEnvContext | undefined;
   private readonly wecomChannel: WecomChannelEnvContext | undefined;
   private botIdentity: AgentBotIdentity | undefined;
 
   constructor(opts: ClaudeAdapterOptions = {}) {
     this.binary = opts.binary ?? 'claude';
+    this.toolPolicy = opts.toolPolicy;
     this.larkChannel = opts.larkChannel;
     this.wecomChannel = opts.wecomChannel;
   }
@@ -86,6 +90,12 @@ export class ClaudeAdapter implements AgentAdapter {
       '--append-system-prompt-file',
       systemPromptFile.path,
     ];
+    if (this.toolPolicy?.allowTools !== undefined) {
+      args.push('--tools', ...(this.toolPolicy.allowTools.length ? this.toolPolicy.allowTools : ['']));
+    }
+    const denied = [...(this.toolPolicy?.denyTools ?? [])];
+    if (this.toolPolicy?.allowTools !== undefined && !denied.includes('mcp__*')) denied.push('mcp__*');
+    if (denied.length > 0) args.push('--disallowedTools', ...denied);
     if (opts.sessionId) args.push('--resume', opts.sessionId);
     if (opts.model) args.push('--model', opts.model);
 
