@@ -29,6 +29,7 @@ function normalizeRootConfig(root: RootConfig): RootConfig {
   const migrations = normalizeRootMigrations(root.migrations);
   return {
     schemaVersion: 2,
+    ...(root.groupResume !== undefined ? { groupResume: root.groupResume } : {}),
     activeProfile: root.activeProfile,
     preferences: {},
     ...(root.secrets ? { secrets: root.secrets } : {}),
@@ -79,6 +80,7 @@ function serializeRootConfig(root: RootConfig): StoredRootConfig {
   const migrations = normalizeRootMigrations(root.migrations);
   return {
     schemaVersion: 2,
+    ...(root.groupResume !== undefined ? { groupResume: root.groupResume } : {}),
     activeProfile: root.activeProfile,
     preferences: {},
     ...(root.secrets ? { secrets: root.secrets } : {}),

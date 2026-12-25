@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -18,6 +18,27 @@ function encodeCwd(cwd: string): string {
 
 function claudeProjectDir(cwd: string): string {
   return join(homedir(), '.claude', 'projects', encodeCwd(cwd));
+}
+
+/** @param cwd 当前真实工作目录 @param id Claude 原始会话 ID，按文件和事件双重核对。 */
+export async function claudeSessionExists(cwd: string, id: string): Promise<boolean> {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,159}$/.test(id)) return false;
+  const path = join(claudeProjectDir(cwd), id + '.jsonl');
+  if (await realpath(path) !== path || !(await stat(path)).isFile()) return false;
+  const stream = createReadStream(path, { encoding: 'utf8' });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.includes('"sessionId"') || !line.includes('"cwd"')) continue;
+      const event = JSON.parse(line);
+      if (event.sessionId === id && typeof event.cwd === 'string')
+        return await realpath(event.cwd) === await realpath(cwd);
+    }
+    return false;
+  } finally {
+    lines.close();
+    stream.destroy();
+  }
 }
 
 /** Return the most recent `limit` jsonl sessions for the given cwd, newest first. */

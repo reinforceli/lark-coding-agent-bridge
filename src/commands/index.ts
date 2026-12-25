@@ -68,6 +68,7 @@ import {
   type ListCodexThreadHistoryOptions,
 } from '../session/codex-history';
 import type { SessionCatalog, SessionCatalogIdentity } from '../session/catalog';
+import { restoreGroupSession, setGroupResume } from '../session/group-resume';
 import { isAlive, readAndPrune, resolveTarget } from '../runtime/registry';
 import { readUiSidecar } from '../ui/sidecar';
 import type { SessionStore } from '../session/store';
@@ -539,6 +540,31 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
   const rest = parts.slice(1).join(' ').trim();
 
   if (sub === 'use' && rest) {
+    if (ctx.chatMode !== 'p2p') {
+      const { sessionCatalog: catalog, sessionCatalogIdentity: identity, controls } = ctx;
+      if (!catalog || !identity || identity.scopeId !== ctx.scope) {
+        await reply(ctx, '当前工作目录或权限不可用，无法恢复。');
+        return;
+      }
+      const cwd = selectedResumeCwd(ctx);
+      const snapshot = () => JSON.stringify([controls.profileConfig.access, controls.profileConfig.permissions,
+        controls.profileConfig.sandbox, controls.profileConfig.codex, selectedResumeCwd(ctx)]);
+      const before = snapshot();
+      const result = await restoreGroupSession({
+        channel: 'feishu', chatId: ctx.msg.chatId, configPath: controls.configPath,
+        profile: controls.profileConfig, profileDir: commandProfilePaths(ctx).profileDir,
+        identity, catalog, sessions: ctx.sessions, lookup: ctx.codexHistoryProvider,
+        current: () => !!cwd && before === snapshot(),
+        reset: async () => {
+          const active = ctx.activeRuns.get(ctx.scope);
+          if (!active) return;
+          ctx.activeRuns.interrupt(ctx.scope);
+          if (!await active.run.waitForExit(30000)) throw Error('旧会话未退出');
+        },
+      }, rest);
+      await reply(ctx, result);
+      return;
+    }
     return applyResume(rest, ctx);
   }
 
@@ -1501,7 +1527,19 @@ async function recallMessage(ctx: CommandContext, messageId: string): Promise<vo
 
 // ────────────── /invite and /remove — access lists ──────────────
 
+/** @param ctx 当前飞书命令上下文 @param enabled 是否开启群会话恢复 */
+async function changeGroupResume(ctx: CommandContext, enabled: boolean): Promise<void> {
+  if (ctx.chatMode === 'p2p') return reply(ctx, '请在目标群执行此命令。');
+  const { controls, msg } = ctx;
+  const result = await setGroupResume(
+    { channel: 'feishu', configPath: controls.configPath, chatId: msg.chatId },
+    enabled, controls.profile, profile => canRunAdminCommand(profile, controls, msg.senderId).ok,
+  );
+  await reply(ctx, result);
+}
+
 async function handleInvite(args: string, ctx: CommandContext): Promise<void> {
+  if (args.trim() === 'resume') return changeGroupResume(ctx, true);
   const tokens = args.trim().split(/\s+/).filter(Boolean).map((token) => token.toLowerCase());
 
   if (tokens.includes('all') && tokens.includes('group')) {
@@ -1615,6 +1653,7 @@ async function handleInvite(args: string, ctx: CommandContext): Promise<void> {
 }
 
 async function handleRemove(args: string, ctx: CommandContext): Promise<void> {
+  if (args.trim() === 'resume') return changeGroupResume(ctx, false);
   const tokens = args.trim().split(/\s+/).filter(Boolean).map((token) => token.toLowerCase());
   const kind = tokens.find((token) => /^(user|admin|group)$/.test(token)) as
     | 'user'

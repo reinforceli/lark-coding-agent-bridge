@@ -5,6 +5,7 @@ import type {
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
 import { dirname, join } from 'node:path';
+import { rememberGroupSession } from '../session/group-resume';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
 import {
@@ -1000,7 +1001,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } else {
     log.info('session', 'fresh', { cwd });
   }
-  const recordSession = (evt: AgentEvent): void => {
+  const recordSession = async (evt: AgentEvent): Promise<void> => {
+    if (!flow.resumeFrom && firstMsg.chatType !== 'p2p' && evt.type === 'system') {
+      const id = capability.agentId === 'codex' ? evt.threadId : evt.sessionId;
+      if (id) await rememberGroupSession({ channel: 'feishu', configPath: controls.configPath, chatId },
+        capability.agentId, id).catch(err => log.fail('group-session', err));
+    }
     recordRunSessionEvent({
       scopeId: scope,
       sessions,
@@ -1552,7 +1558,7 @@ async function processAgentStream(
   events: AsyncIterable<AgentEvent>,
   scope: string,
   idleTimeoutMs: number | undefined,
-  recordSession: (event: AgentEvent) => void,
+  recordSession: (event: AgentEvent) => void | Promise<void>,
   flush: (state: RunState) => Promise<void>,
 ): Promise<RunState> {
   const runStart = Date.now();
@@ -1611,7 +1617,7 @@ async function processAgentStream(
       armOrPauseIdle();
 
       if (evt.type === 'system') {
-        recordSession(evt);
+        await recordSession(evt);
         continue;
       }
       if (evt.type === 'usage') {

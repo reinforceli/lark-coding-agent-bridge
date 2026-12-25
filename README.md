@@ -357,6 +357,12 @@ Set `LARK_CHANNEL_HOME=/path/to/state` to move all local bridge state. `LARK_CHA
 
 ## Access control
 
+### Group session resume on Feishu and WeCom
+
+After granting ordinary chat access, an owner or admin can run `/invite resume` in the target group. Members and bots can then use `/resume use <raw ID>` for that group's Codex threads or Claude Code sessions. `/remove resume` disables switching and preserves the bindings. Use `/new` to leave the current session. DMs retain the token flow.
+
+All profiles using the same config share the root-level `groupResume` field. For example, add `"groupResume": {"feishu":{"oc_example":{"enabled":true,"codex":["thread-id"],"claude":[]}},"wecom":{}}` alongside `profiles`. New group sessions are recorded in `group-sessions.json` beside the config. An administrator must manually assign unregistered local IDs in the config. Only share sessions suitable for the group. Conflicting assignments across groups or platforms are rejected. The receiving agent must have access to the original session in its current workspace. See [the configuration example](README.zh.md#在飞书和企业微信群中恢复会话).
+
 **Chat access is private by default: out of the box, only *you* can use the bot in DMs and groups.** "You" = whoever created / owns the Feishu app (the person who scanned the QR to set it up). The bot figures out who the app owner is automatically from Feishu, so **solo chat use needs zero configuration** — you can DM it and `@`-mention it in any group, and everyone else's chat messages are silently ignored (no "permission denied" reply, which would only confirm the bot exists). Cloud-doc comments are document-scoped; see below.
 
 To let other people or groups in, add them to one of three lists:

@@ -44,6 +44,8 @@ const HELP = [
   '/cd <绝对路径> — 切换本会话的工作目录（仅管理员）',
   '/ws list|save <名称>|use <名称>|remove <名称> — 工作区别名（管理员）',
   '/resume [1-20] / /resume use <令牌> — 私聊恢复兼容会话',
+  '/invite resume / /remove resume — 管理员开启或关闭本群恢复权限',
+  '/resume use <原始会话ID> — 恢复已归属本群的会话',
   '/timeout [1-120|off|default] — 当前会话空闲超时（分钟）',
   '/config [set <配置项> <值>|reset <配置项>] — 配置（管理员）',
   '/invite user|admin <userid或@姓名> / /remove user|admin <userid或@姓名> — 访问管理（管理员）',

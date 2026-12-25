@@ -29,6 +29,8 @@ export interface CodexThreadHistoryEntry {
 }
 
 export interface ListCodexThreadHistoryOptions {
+  /** 指定后使用 thread/read 精确查询，不受最近历史条数限制。 */
+  threadId?: string;
   binary: string;
   cwd: string;
   limit: number;
@@ -131,6 +133,12 @@ export async function listCodexThreadHistory(
         cleanup({ kill: true });
         return;
       }
+      if (options.threadId) {
+        const thread = normalizeThread(recordValue(response.result)?.thread);
+        resolve(thread?.threadId === options.threadId ? [thread] : []);
+        cleanup({ kill: true });
+        return;
+      }
       const parsed = parseThreadListResponse(response.result);
       if (!parsed.ok) {
         reject(parsed.error);
@@ -200,6 +208,9 @@ function initializeRequest() {
 }
 
 function listRequest(options: ListCodexThreadHistoryOptions) {
+  if (options.threadId) {
+    return { method: 'thread/read', id: 2, params: { threadId: options.threadId, includeTurns: false } };
+  }
   return {
     method: 'thread/list',
     id: 2,

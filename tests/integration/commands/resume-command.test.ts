@@ -1,4 +1,7 @@
 import { join } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { createRootConfig, loadRootConfig, saveRootConfig } from '../../../src/config/profile-store.js';
+import { rememberGroupSession } from '../../../src/session/group-resume.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CardActionEvent, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../../../src/agent/capability.js';
@@ -39,6 +42,74 @@ interface Harness {
 const cleanups: Array<() => Promise<void>> = [];
 
 describe('agent-aware resume commands', () => {
+  it('validates exact Claude history outside the recent list without allowing group members to grant access', async () => {
+    const h = await createHarness('claude');
+    const { controls, tmp, identity } = h;
+    await saveRootConfig(createRootConfig('claude', controls.profileConfig), controls.configPath);
+    const mode = { chatMode: 'group' as const };
+    await h.run('/invite resume', mode);
+    controls.botOwnerId = 'someone-else';
+    controls.profileConfig.access.admins = [];
+    await h.run('/remove resume', mode);
+    expect(lastMarkdown(h.channel)).toContain('管理员');
+    const cwd = identity.cwdRealpath;
+    const folder = join(tmp.root, '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+    await mkdir(folder, { recursive: true });
+    for (const id of ['old-session', 'wrong-dir']) {
+      await rememberGroupSession({ configPath: controls.configPath, channel: 'feishu', chatId: 'chat-1' }, 'claude', id);
+      await writeFile(join(folder, id + '.jsonl'), JSON.stringify({ sessionId: id, cwd: id === 'wrong-dir' ? tmp.root : cwd }));
+    }
+    vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', tmp.root);
+    try {
+      await h.run('/resume use old-session', mode);
+      expect(h.sessions.resumeFor('chat-1', cwd)).toBe('old-session');
+      await h.run('/resume use wrong-dir', mode);
+      expect(lastMarkdown(h.channel)).toContain('工作目录不匹配');
+      expect(h.catalog.activeFor(identity)?.sessionId).toBe('old-session');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('gates exact Codex IDs by group, persists native history and rejects conflicting manual grants', async () => {
+    const h = await createHarness('codex');
+    const { configPath, profileConfig } = h.controls;
+    const group = { channel: 'feishu' as const, configPath, chatId: 'chat-1' };
+    const mode = { chatMode: 'group' as const };
+    await saveRootConfig(createRootConfig('codex', profileConfig), configPath);
+    await Promise.all(['old', 'recent'].map(id => rememberGroupSession(group, 'codex', id)));
+    for (const id of ['old', 'recent', 'manual', 'foreign']) {
+      h.codexHistory.push({ ...codexThread(id, '', 10), cwd: h.tmp.workspace });
+    }
+    await h.run('/resume use old', mode);
+    expect(lastMarkdown(h.channel)).toContain('未开启');
+    await h.run('/invite resume', mode);
+    await h.run('/invite resume', mode);
+    await h.run('/resume use old', mode);
+    expect(h.catalog.activeFor(h.identity)?.threadId).toBe('old');
+    await h.run('/resume use manual', mode);
+    expect(lastMarkdown(h.channel)).toContain('未绑定');
+    const root = (await loadRootConfig(configPath))!;
+    const grant = root.groupResume!.feishu!['chat-1']!;
+    grant.codex = ['manual', 'foreign', 'missing'];
+    root.groupResume!.wecom = { 'chat-1': { enabled: true, codex: ['foreign'] } };
+    await saveRootConfig(root, configPath);
+    await h.run('/resume use manual', mode);
+    expect(h.catalog.activeFor(h.identity)?.threadId).toBe('manual');
+    await h.run('/resume use foreign', mode);
+    expect(lastMarkdown(h.channel)).toContain('冲突');
+    await h.run('/resume use missing', mode);
+    expect(lastMarkdown(h.channel)).toContain('不存在');
+    expect(h.catalog.activeFor(h.identity)?.threadId).toBe('manual');
+    await h.run('/remove resume', mode);
+    await h.run('/resume use recent', mode);
+    expect(lastMarkdown(h.channel)).toContain('未开启');
+    expect((await loadRootConfig(configPath))?.groupResume?.feishu?.['chat-1']).toEqual({ ...grant, enabled: false });
+    await h.run('/invite resume', mode);
+    await h.run('/resume use recent', mode);
+    expect(h.catalog.activeFor(h.identity)?.threadId).toBe('recent');
+  });
+
   afterEach(async () => {
     await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
   });

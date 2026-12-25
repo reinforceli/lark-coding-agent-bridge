@@ -223,7 +223,15 @@ export function effectiveLarkCliIdentity(
   return profile.mode === 'team' ? 'bot-only' : profile.larkCli.identityPreset;
 }
 
+/** 各平台独立的群恢复开关及管理员手工绑定的原始会话 ID。 */
+export type GroupResume = Partial<Record<ChannelKind, Record<string, {
+  enabled: boolean;
+  codex?: string[];
+  claude?: string[];
+}>>>;
+
 export interface RootConfig {
+  groupResume?: GroupResume;
   schemaVersion: 2;
   activeProfile: string;
   preferences: Record<string, never>;

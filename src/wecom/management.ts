@@ -11,6 +11,8 @@ import { verifyOwnerBindingCode } from './owner-binding';
 
 /** Host controls bound exclusively to one WeCom profile. */
 export interface WecomManagement {
+  /** 群恢复列表使用各平台共用的根配置路径。 */
+  configPath?: string;
   profileName: string;
   profileDir: string;
   instanceId?: string;
@@ -52,7 +54,7 @@ export async function createWecomManagement(opts: {
   }
   let saving = Promise.resolve();
   return {
-    profileName: opts.profileName, profileDir: opts.profileDir, instanceId: opts.instanceId,
+    profileName: opts.profileName, profileDir: opts.profileDir, instanceId: opts.instanceId, configPath: opts.configPath,
     lifecycle: opts.lifecycle,
     async claimOwner(code, senderId) {
       if (!senderId) return false;

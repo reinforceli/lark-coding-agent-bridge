@@ -395,6 +395,31 @@ prefix_rule(pattern = ["rm"], decision = "forbidden")
 - 陌生人发消息一律静默丢弃，不会有任何回复。唯一的例外：有人在一个还没开放的群里 @bot，bot 会回一句友好提示，告诉他可以让管理员发 `/invite group` 开放这个群。
 - 云文档评论按文档权限生效：能在支持的文档里评论并 @bot 的人可以触发回复。
 
+### 在飞书和企业微信群中恢复会话
+
+1. 先按原有规则开放聊天权限。在目标群中，机器人所有者或管理员发送 `@机器人 /invite resume` 开启恢复。重复执行不会清除已有绑定。`/invite group` 和 `/invite all group` 只管理普通群访问。
+2. 收到群消息的机器人按当前引擎处理 `@机器人 /resume use <原始会话ID>`。群成员和能向该机器人发送消息的应用都可操作。群内不列出历史。私聊继续用一次性候选令牌。
+3. 管理员发送 `@机器人 /remove resume` 关闭后续切换，保留记录。若要退出当前会话，另发 `/new`。
+
+群恢复配置放在 `~/.lark-channel/config.json` 的根节点，与 `profiles` 同级。共用该配置的机器人共享开关和会话归属。下面只展示新增字段。手工编辑后下一次恢复命令即读取最新配置。
+
+```json
+{
+  "groupResume": {
+    "feishu": {
+      "oc_example": { "enabled": true, "codex": ["example-thread-id"], "claude": [] }
+    },
+    "wecom": {
+      "example-chat-id": { "enabled": true, "codex": [], "claude": ["example-session-id"] }
+    }
+  }
+}
+```
+
+新版在群内新建的会话自动记入根配置同目录的 `group-sessions.json`，切换和重启均保留。升级前未登记的会话、后台生成的视频会话和其他本机会话须由管理员将原始 ID 填入目标群对应的数组。向群开放前确认会话内容适合群内成员查看。不得将同一引擎的会话 ID 绑定给多个群或平台，发生冲突时拒绝恢复。
+
+恢复时核验接收机器人的当前策略和真实工作目录。Codex 须能通过相同的 CODEX_HOME 读取线程，Claude Code 须能访问该目录对应的本机会话文件。成功回执表示已选中会话，下一条消息才执行续聊。权限不足、目录不符或找不到会话时，先核查配置和原会话所在机器。多个版本共用配置时，旧版本保存配置可能丢弃新字段，请先备份配置。
+
 ### 高级：直接改配置文件
 
 不想在飞书里点的话，`/invite`、`/config` 背后写的是 `~/.lark-channel/config.json` 中对应 profile 的 `access` 字段。空白名单表示这个名单没人，不表示所有人都能用。下面只是 profile 里的字段片段，不要整段覆盖 `config.json`：

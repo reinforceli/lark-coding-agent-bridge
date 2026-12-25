@@ -9,6 +9,7 @@ import { evaluateRunPolicy } from '../policy/run-policy';
 import { listRecentSessions } from '../session/history';
 import { listCodexThreadHistory } from '../session/codex-history';
 import type { SessionCatalogIdentity } from '../session/catalog';
+import { restoreGroupSession, setGroupResume } from '../session/group-resume';
 
 const DEFAULTS = { model: 'default', messageReply: 'stream', showToolCalls: true, cotMessages: 'off', maxConcurrentRuns: 10, runIdleTimeoutMinutes: 0 };
 type PreferenceKey = keyof typeof DEFAULTS;
@@ -39,6 +40,16 @@ export async function handleManagementCommand(name: string, arg: string, deps: W
     case 'invite':
     case 'remove': {
       if (!management) return '配置保存接口不可用。';
+      if (arg === 'resume') {
+        if (deps.chatType !== 'group' || !deps.chatId) return '请在目标群执行此命令。';
+        if (!management.configPath || !deps.isAdmin || !deps.senderId) return '只有管理员可修改群会话恢复权限。';
+        const sender = deps.senderId;
+        return setGroupResume(
+          { channel: 'wecom', configPath: management.configPath, chatId: deps.chatId },
+          name === 'invite', management.profileName,
+          latest => sender === latest.wecom?.ownerUserId || latest.access.admins.includes(sender),
+        );
+      }
       const kind = parts[0];
       let id = parts.slice(1).join(' ').trim();
       if ((kind === 'user' || kind === 'admin') && id.startsWith('@')) {
@@ -157,7 +168,8 @@ function clearSession(deps: WecomCommandDeps): void {
 
 /** List compatible history and apply short-lived, scope-bound restore tokens. */
 async function resume(arg: string, deps: WecomCommandDeps, cwd: string): Promise<string> {
-  if (deps.chatType === 'group') return '群聊不展示或恢复历史，请私聊使用 /resume。';
+  if (deps.chatType === 'group' && !arg.startsWith('use '))
+    return '群聊不展示历史，请私聊使用 /resume。已授权群可使用 /resume use <原始会话ID>。';
   if (!deps.sessionCatalog || !deps.senderId) return '会话历史接口不可用。';
   const workspace = await resolveWorkingDirectory(cwd);
   if (!workspace.ok) return workspace.userVisible;
@@ -166,6 +178,20 @@ async function resume(arg: string, deps: WecomCommandDeps, cwd: string): Promise
     access: { ok: true, reason: deps.isAdmin ? 'allowed-admin' : 'allowed-user' }, capability: profile.agentKind === 'claude' ? claudeCapability(profile) : codexCapability(profile), profileConfig: profile, now: Date.now(), codexHome: profile.codex?.codexHome, inheritCodexHome: profile.codex?.inheritCodexHome });
   if (!policy.ok) return policy.rejectReason.userVisible;
   const identity: SessionCatalogIdentity = { scopeId: deps.scopeId, agentId: profile.agentKind, cwdRealpath: workspace.cwdRealpath, policyFingerprint: policy.policyFingerprint };
+  if (deps.chatType === 'group') {
+    const management = deps.management;
+    if (!management?.configPath || !deps.chatId || deps.scopeId !== 'wecom:group:' + deps.chatId)
+      return '当前群配置不可用，无法恢复。';
+    const snapshot = () => JSON.stringify([profile.permissions, profile.access, profile.sandbox, profile.codex,
+      deps.workspaces.cwdFor(deps.scopeId) ?? profile.workspaces.default ?? '']);
+    const before = snapshot();
+    return restoreGroupSession({
+      channel: 'wecom', chatId: deps.chatId, configPath: management.configPath, profile,
+      profileDir: management.profileDir, catalog: deps.sessionCatalog, sessions: deps.sessions, identity,
+      current: () => before === snapshot(),
+      reset: async () => { await deps.resetScope?.(); },
+    }, arg.slice(4).trim());
+  }
   for (const [key, value] of candidates) if (value.expires <= Date.now()) candidates.delete(key);
   if (arg.startsWith('use ')) {
     const token = arg.slice(4).trim();

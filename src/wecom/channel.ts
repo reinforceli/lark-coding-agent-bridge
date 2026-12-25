@@ -16,6 +16,7 @@ import type { SessionStore } from '../session/store';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { WorkspaceStore } from '../workspace/store';
 import { recordRunSessionEvent, startRunFlow } from '../bot/run-flow';
+import { rememberGroupSession } from '../session/group-resume';
 import { classifyInbound, type WecomMessage } from './normalize';
 import { loadMedia } from './media';
 import type { WecomSender } from './outbound';
@@ -425,7 +426,11 @@ export class WecomBridge {
       ? getMessageReplyMode({ accounts: this.deps.profileConfig.accounts, preferences }) !== 'text' : Boolean(this.deps.streaming);
     let state: RunState;
     try {
-      state = await this.streamOrFinalReply(message, watchWecomRun(result.execution, idleMinutes), scopeId, result.policy, preferences, idleMinutes, streaming, historyFingerprint);
+      const events = watchWecomRun(result.execution, idleMinutes);
+      const configPath = this.deps.management?.configPath;
+      const source = !result.resumeFrom && message.chatType === 'group' && message.chatId && configPath
+        ? this.recordGroupEvents(events, configPath, message.chatId) : events;
+      state = await this.streamOrFinalReply(message, source, scopeId, result.policy, preferences, idleMinutes, streaming, historyFingerprint);
     } catch (err) {
       // The first ACK may fail before the lazy event consumer starts its cleanup loop.
       await result.execution.stop();
@@ -561,6 +566,19 @@ export class WecomBridge {
       if (classifyStreamAck(ack.errcode) !== 'ok') throw new Error(`WeCom fallback send failed: ${ack.errcode}`);
     } else {
       log.warn('wecom', 'stream expired; missing fallback target', { chatId: message.chatId });
+    }
+  }
+
+  /** @param events 新会话事件流 @param configPath 全局配置 @param chatId 实际来源群 */
+  private async *recordGroupEvents(events: AsyncIterable<AgentEvent>, configPath: string, chatId: string) {
+    const kind = this.deps.capability.agentId;
+    for await (const event of events) {
+      if (event.type === 'system') {
+        const id = kind === 'codex' ? event.threadId : event.sessionId;
+        if (id) await rememberGroupSession({ configPath, channel: 'wecom', chatId }, kind, id)
+          .catch(err => log.fail('group-session', err));
+      }
+      yield event;
     }
   }
 

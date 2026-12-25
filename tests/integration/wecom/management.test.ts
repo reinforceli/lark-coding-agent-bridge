@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { rememberGroupSession } from '../../../src/session/group-resume.js';
+import * as codexHistory from '../../../src/session/codex-history.js';
 import { createTmpProfile } from '../../helpers/tmp-profile.js';
 import { FakeAgentAdapter } from '../../helpers/fake-agent.js';
 import { normalizeProfileConfig } from '../../../src/config/profile-schema.js';
@@ -61,6 +64,55 @@ async function harness() {
 }
 
 describe('WeCom management commands', () => {
+  it('switches WeCom Codex threads in order and honors revocation during lookup', async () => {
+    const h = await harness();
+    const profile = normalizeProfileConfig({ ...h.profile, agentKind: 'codex', codex: { binaryPath: 'codex' } });
+    const group = { ...h.deps, profile, scopeId: 'wecom:group:g', chatType: 'group' as const, chatId: 'g' };
+    const root = (await loadRootConfig(h.configPath))!;
+    root.profiles.wx = profile;
+    root.groupResume = { wecom: { g: { enabled: true, codex: ['thread-1', 'thread-2', 'revoked'] } } };
+    await saveRootConfig(root, h.configPath);
+    const provider = vi.spyOn(codexHistory, 'listCodexThreadHistory').mockImplementation(async ({ threadId, cwd }) => {
+      if (threadId === 'revoked') await handleWecomCommand('/remove resume', group);
+      return [{ threadId: threadId!, cwd, source: 'appServer', preview: '', createdAtMs: 1, updatedAtMs: 1 }];
+    });
+    try {
+      const results = await Promise.all(['thread-1', 'thread-2'].map(id => handleWecomCommand('/resume use ' + id, group)));
+      expect(results.every(reply => reply?.includes('已完成'))).toBe(true);
+      expect(await handleWecomCommand('/resume use revoked', group)).toContain('未开启');
+      expect(group.sessionCatalog?.entries().find(e => e.scopeId === group.scopeId)?.threadId).toBe('thread-2');
+    } finally {
+      provider.mockRestore();
+    }
+  });
+
+  it('enables group Claude resume for members and rejects cross-group sessions before reset', async () => {
+    const h = await harness();
+    const group = { ...h.deps, scopeId: 'wecom:group:g1', chatType: 'group' as const, chatId: 'g1' };
+    const member = { ...group, isAdmin: false, senderId: 'member' };
+    expect(await handleWecomCommand('/invite resume', member)).toContain('管理员');
+    expect(await handleWecomCommand('/invite resume', h.deps)).toContain('目标群');
+    expect(await handleWecomCommand('/invite resume', group)).toContain('已开启');
+    const cwd = await realpath(h.tmp.workspace);
+    const dir = join(h.tmp.root, '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'session-test.jsonl'), JSON.stringify({ sessionId: 'session-test', cwd }));
+    await rememberGroupSession({ configPath: h.configPath, channel: 'wecom', chatId: 'g1' }, 'claude', 'session-test');
+    await rememberGroupSession({ configPath: h.configPath, channel: 'wecom', chatId: 'g2' }, 'claude', 'other');
+    expect(await handleWecomCommand('/resume use other', member)).toContain('未绑定');
+    expect(group.resetScope).not.toHaveBeenCalled();
+    vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', h.tmp.root);
+    try {
+      expect(await handleWecomCommand('/resume use session-test', member)).toContain('已完成');
+      expect(group.sessions.resumeFor(group.scopeId, cwd)).toBe('session-test');
+      expect(await handleWecomCommand('/remove resume', group)).toContain('已关闭');
+      expect(await handleWecomCommand('/resume use session-test', member)).toContain('未开启');
+      expect(group.resetScope).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('binds the creator from a host proof before the access gate and rejects reuse', async () => {
     const h = await harness();
     await h.management.update((profile) => { delete profile.wecom!.ownerUserId; });
